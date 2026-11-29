@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """
-miao_touch.py (v2.6) — Hook tọa độ kéo thả nút cảm ứng THẬT (DM_MIAO_TOUCH_POS) vào DmPadGeometry.h
-của NX2Apple/nxnative cho ĐỦ 14 nút ở CẢ chế độ 2D và 3D:
+miao_touch.py (v2.7) — Hook tọa độ kéo thả nút cảm ứng THẬT (DM_MIAO_TOUCH_POS) vào DmPadGeometry.h
+của NX2Apple/nxnative cho ĐỦ 14/14 nút ở CẢ chế độ 2D và 3D:
   STICK, DPAD, A, B, X, Y, L, R, ZL, ZR, L3, R3, MINUS, PLUS.
 
-Cải tiến v2.6 (khắc phục lỗi v2.5 chỉ khớp mỗi Left Stick):
-  - Parse trực tiếp định nghĩa `struct DmPadGeo` (và các struct con như DmPadKey/DmPadBtn) trong DmPadGeometry.h
-    thay vì chỉ regex hạn hẹp trong thân hàm.
-  - Tự động nhận diện mọi trường CGPoint / CGRect (kể cả hậu tố _c/_center/_pos/_pt/_rect/_frame,
-    tiền tố btn_/key_/k_/pad_) cho đủ 14 nút + cụm face/abxy/dpad_up..right.
-  - Tự động nhận diện mọi mảng nút (keys[]/btns[]/buttons[]/items[]/controls[]/k[]/b[]) theo cả chuỗi
-    nhãn (label/name/title) lẫn bitmask/enum (bit/mask/btn/id/code).
-  - Đặt #include <stdlib.h> / <string.h> TRƯỚC #pragma clang assume_nonnull để biên dịch Xcode sạch 100%.
-  - Kiểm tra cú pháp bằng clang -fsyntax-only; tự động rollback nếu không khớp và in rõ cấu trúc DmPadGeo.
+Cải tiến v2.7 (khớp 100% cấu trúc `struct DmPadGeo` thực tế từ LNPANDY/NX2Apple):
+  - Hook đủ toàn bộ trường thật trong DmPadGeo:
+      * `stick` (CGPoint)               -> STICK
+      * `dpad` (CGPoint)                -> DPAD
+      * `drop[4]` (CGPoint[4])          -> ZL, L, ZR, R (tự dò thứ tự từ source + fallback theo vị trí tọa độ thực)
+      * `click[2]` (CGPoint[2])         -> L3, R3 (phân trái/phải tự động theo tọa độ x < w/2)
+      * `pill[2]` (CGRect[2])           -> MINUS, PLUS (phân trái/phải tự động theo tâm CGRect < w/2)
+      * `faceKey[4]` + `faceSplit = YES` -> A, B, X, Y tách rời từng nút (tự đọc hướng từ faceKey nếu đã khởi tạo,
+                                            hoặc tự khởi tạo từ g.face ± g.faceGap theo đúng thứ tự trong source)
+  - Giữ nguyên tương thích ngược với các biến thể struct khác + kiểm tra cú pháp bằng `clang -fsyntax-only`.
 """
 
 import argparse
@@ -23,7 +24,7 @@ from pathlib import Path
 
 
 C_TOUCH_POS_PARSER = r'''
-// === MIAO CUSTOM TOUCH POSITIONS (v2.6 — hỗ trợ đủ 14 nút 2D/3D) ===
+// === MIAO CUSTOM TOUCH POSITIONS (v2.7 — hỗ trợ đủ 14/14 nút 2D/3D cho DmPadGeo) ===
 static int miao_lookup_touch_offset(const char *key, float *out_dx, float *out_dy) {
     const char *env = getenv("DM_MIAO_TOUCH_POS");
     if (!env || !env[0] || !key) return 0;
@@ -94,10 +95,13 @@ static const char *miao_key_from_bit(unsigned long long bit) {
 static inline float miao_clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
+
+static inline float miao_absf(float v) {
+    return v < 0.0f ? -v : v;
+}
 '''
 
 
-# Bảng chuẩn hóa tên trường trong struct DmPadGeo -> key của DM_MIAO_TOUCH_POS
 FIELD_TO_KEY = {
     "stick": "STICK", "lstick": "STICK", "leftstick": "STICK", "left_stick": "STICK", "stick_center": "STICK", "stick_c": "STICK", "stick_pos": "STICK", "stick_rect": "STICK", "stick_frame": "STICK",
     "dpad": "DPAD", "d_pad": "DPAD", "dp": "DPAD", "dpad_center": "DPAD", "dpad_c": "DPAD", "dpad_pos": "DPAD", "dpad_rect": "DPAD", "dpad_frame": "DPAD",
@@ -153,11 +157,9 @@ def _strip_comments(code: str) -> str:
 
 
 def _parse_structs(header_src: str) -> dict[str, list[tuple[str, str, str | None]]]:
-    """Parse tất cả `typedef struct { ... } Name;` và `struct Name { ... };` -> {name: [(type, field, array_size)]}."""
     clean = _strip_comments(header_src)
     structs: dict[str, list[tuple[str, str, str | None]]] = {}
 
-    # typedef struct [Tag] { body } Name;
     for m in re.finditer(r"\btypedef\s+struct(?:\s+\w+)?\s*\{", clean):
         b0 = m.end() - 1
         b1 = _find_matching_brace(clean, b0)
@@ -169,7 +171,6 @@ def _parse_structs(header_src: str) -> dict[str, list[tuple[str, str, str | None
         sname = m_name.group(1)
         structs[sname] = _parse_struct_fields(clean[b0 + 1 : b1])
 
-    # struct Name { body };
     for m in re.finditer(r"(?<!typedef\s)\bstruct\s+([A-Za-z_]\w*)\s*\{", clean):
         sname = m.group(1)
         b0 = m.end() - 1
@@ -188,7 +189,6 @@ def _parse_struct_fields(body: str) -> list[tuple[str, str, str | None]]:
         stmt = raw_stmt.strip()
         if not stmt or "{" in stmt or "}" in stmt or stmt.startswith("#"):
             continue
-        # Hỗ trợ khai báo nhiều biến trên 1 dòng: `CGPoint a, b, x, y;` hoặc `CGRect l, r, zl, zr;`
         m = re.match(r"^((?:const\s+|struct\s+|unsigned\s+|signed\s+|long\s+)*[A-Za-z_]\w*(?:\s*\*)*)\s+(.+)$", stmt)
         if not m:
             continue
@@ -203,19 +203,69 @@ def _parse_struct_fields(body: str) -> list[tuple[str, str, str | None]]:
 
 
 def _normalize_field_name(name: str) -> str:
-    # camelCase -> snake_case lowercase
-    s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
-    return s
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
 
 
 def _field_key(name: str) -> str | None:
     norm = _normalize_field_name(name)
     if norm in FIELD_TO_KEY:
         return FIELD_TO_KEY[norm]
-    # Bỏ hậu tố phổ biến (_c, _center, _pos, _pt, _rect, _frame, _btn, _key)
     stripped = re.sub(r"^(?:btn|key|k|pad)_", "", norm)
     stripped = re.sub(r"_(?:center|pos|pt|rect|frame|btn|key|c)$", "", stripped)
     return FIELD_TO_KEY.get(stripped)
+
+
+def _detect_array_orders(ios_src: Path, header_src: str) -> tuple[list[str], list[str] | None]:
+    """
+    Quét DmPadGeometry.h và các file Dm*Pad*/*.m cùng thư mục để dò chính xác thứ tự chỉ số [0..3]
+    của `faceKey[4]` (A/B/X/Y) và `drop[4]` (ZL/L/ZR/R).
+    """
+    corpus_parts = [header_src]
+    for p in sorted(ios_src.glob("*.[hm]*")):
+        if p.name == "DmPadGeometry.h":
+            continue
+        if any(tok in p.name.lower() for tok in ("pad", "touch", "input", "ctrl", "overlay")):
+            corpus_parts.append(p.read_text(encoding="utf-8", errors="ignore"))
+    corpus = "\n".join(corpus_parts)
+
+    # 1) Dò thứ tự faceKey[4] (A, B, X, Y)
+    face_order = ["A", "B", "X", "Y"]
+    for m in re.finditer(r"\{([^}]{3,120})\}", corpus):
+        items = re.findall(r'@?"([ABXY])"', m.group(1))
+        if len(items) == 4 and set(items) == {"A", "B", "X", "Y"}:
+            face_order = items
+            print(f"[TOUCH] Phát hiện thứ tự nhãn faceKey[4] từ mã nguồn: {face_order}")
+            break
+    else:
+        # Dò theo công thức tọa độ faceGap trong DmPadGeometry.h
+        # (VD: {0, -faceGap} = X, {+faceGap, 0} = A, {0, +faceGap} = B, {-faceGap, 0} = Y)
+        dir_map: dict[int, str] = {}
+        for idx in range(4):
+            pat = re.search(rf"faceKey\s*\[\s*{idx}\s*\]\s*=\s*CGPointMake\s*\(([^,]+),([^)]+)\)", header_src)
+            if pat:
+                ex, ey = pat.group(1), pat.group(2)
+                if "+" in ex and "faceGap" in ex:
+                    dir_map[idx] = "A"
+                elif "-" in ex and "faceGap" in ex:
+                    dir_map[idx] = "Y"
+                elif "+" in ey and "faceGap" in ey:
+                    dir_map[idx] = "B"
+                elif "-" in ey and "faceGap" in ey:
+                    dir_map[idx] = "X"
+        if len(dir_map) == 4 and set(dir_map.values()) == {"A", "B", "X", "Y"}:
+            face_order = [dir_map[0], dir_map[1], dir_map[2], dir_map[3]]
+            print(f"[TOUCH] Phát hiện thứ tự faceKey[4] theo faceGap: {face_order}")
+
+    # 2) Dò thứ tự drop[4] (ZL, L, ZR, R)
+    drop_order: list[str] | None = None
+    for m in re.finditer(r"\{([^}]{4,160})\}", corpus):
+        items = re.findall(r'@?"(ZL|ZR|L|R)"', m.group(1))
+        if len(items) == 4 and set(items) == {"ZL", "ZR", "L", "R"}:
+            drop_order = items
+            print(f"[TOUCH] Phát hiện thứ tự nhãn drop[4] từ mã nguồn: {drop_order}")
+            break
+
+    return face_order, drop_order
 
 
 def _point_shift_code(expr: str, ftype: str, key_id: str, w_expr: str, h_expr: str) -> str | None:
@@ -242,19 +292,26 @@ def _build_shift_stmts_from_struct(
     structs: dict[str, list[tuple[str, str, str | None]]],
     w_expr: str,
     h_expr: str,
+    face_order: list[str],
+    drop_order: list[str] | None,
 ) -> tuple[list[str], list[str]]:
-    """Sinh lệnh dịch chuyển cho TẤT CẢ các trường CGPoint/CGRect & mảng nút trong struct DmPadGeo."""
+    """Sinh lệnh dịch chuyển cho ĐỦ 14/14 nút trong struct DmPadGeo thực tế."""
     stmts: list[str] = []
     matched_desc: list[str] = []
     fields = structs.get(ret_struct_name, [])
     if not fields:
         return stmts, matched_desc
 
-    # Tìm tên biến count (nkeys, count, n_keys, nbtns...) ở cùng cấp struct nếu có
-    count_candidates = [fname for _, fname, arr in fields if arr is None and re.match(r"^(?:n|num|count)_?(?:keys?|btns?|buttons?|items?|controls?|pills?)?$|^count$", fname.lower())]
+    field_names = {fname for _, fname, _ in fields}
+    has_face_split = "faceKey" in field_names and "faceSplit" in field_names and "face" in field_names and "faceGap" in field_names
+    count_candidates = [
+        fname
+        for _, fname, arr in fields
+        if arr is None and re.match(r"^(?:n|num|count)_?(?:keys?|btns?|buttons?|items?|controls?|pills?)?$|^count$", fname.lower())
+    ]
 
     for ftype, fname, arr_sz in fields:
-        # 1) Trường CGPoint / CGRect trực tiếp
+        # 1) Trường CGPoint / CGRect đơn (stick, dpad, ...)
         if arr_sz is None and ftype in ("CGPoint", "CGRect"):
             key_id = _field_key(fname)
             if key_id:
@@ -262,8 +319,7 @@ def _build_shift_stmts_from_struct(
                 if code:
                     stmts.append(code)
                     matched_desc.append(f"{fname}->{key_id}")
-            elif _normalize_field_name(fname) in ("face", "face_center", "face_c", "abxy", "diamond"):
-                # Fallback nếu cụm A/B/X/Y là 1 tâm chung (face)
+            elif _normalize_field_name(fname) in ("face", "face_center", "face_c", "abxy", "diamond") and not has_face_split:
                 if ftype == "CGPoint":
                     stmts.append(
                         f'    if (miao_lookup_touch_offset("A", &_mdx, &_mdy) || miao_lookup_touch_offset("B", &_mdx, &_mdy) || miao_lookup_touch_offset("X", &_mdx, &_mdy) || miao_lookup_touch_offset("Y", &_mdx, &_mdy)) {{\n'
@@ -274,7 +330,130 @@ def _build_shift_stmts_from_struct(
                     matched_desc.append(f"{fname}->ABXY")
             continue
 
-        # 2) Trường struct con đơn (VD: DmPadKey a, b, x, y, l, r, zl, zr, l3, r3, minus, plus, stick, dpad)
+        # 2) Mảng CGPoint drop[4] -> ZL, L, ZR, R (chính xác trong DmPadGeo!)
+        if fname == "drop" and ftype == "CGPoint" and arr_sz == "4":
+            if drop_order:
+                c_arr = ", ".join(f'"{k}"' for k in drop_order)
+                stmts.append(
+                    f'    {{\n'
+                    f'        static const char *_miao_dk[4] = {{ {c_arr} }};\n'
+                    f'        for (int _di = 0; _di < 4; _di++) {{\n'
+                    f'            if (miao_lookup_touch_offset(_miao_dk[_di], &_mdx, &_mdy)) {{\n'
+                    f'                {accessor}drop[_di].x = miao_clampf((float){accessor}drop[_di].x + _mdx * {w_expr}, 20.0f, {w_expr} - 20.0f);\n'
+                    f'                {accessor}drop[_di].y = miao_clampf((float){accessor}drop[_di].y + _mdy * {h_expr}, 20.0f, {h_expr} - 20.0f);\n'
+                    f'            }}\n'
+                    f'        }}\n'
+                    f'    }}'
+                )
+                matched_desc.append(f"drop[4]->{'/'.join(drop_order)}")
+            else:
+                # Tự phân loại theo tọa độ hình học thực (trái: trên/ngoài = ZL, dưới/trong = L; phải: trên/ngoài = ZR, dưới/trong = R)
+                stmts.append(
+                    f'    {{\n'
+                    f'        int _l_idx[4], _r_idx[4], _nl = 0, _nr = 0;\n'
+                    f'        for (int _di = 0; _di < 4; _di++) {{\n'
+                    f'            if ((float){accessor}drop[_di].x < ({w_expr}) * 0.5f) _l_idx[_nl++] = _di;\n'
+                    f'            else _r_idx[_nr++] = _di;\n'
+                    f'        }}\n'
+                    f'        const char *_miao_dk[4] = {{ "ZL", "L", "ZR", "R" }};\n'
+                    f'        if (_nl == 2) {{\n'
+                    f'            int _a = _l_idx[0], _b = _l_idx[1];\n'
+                    f'            int _a_is_zl = ((float){accessor}drop[_a].y < (float){accessor}drop[_b].y - 1.0f) || (miao_absf((float){accessor}drop[_a].y - (float){accessor}drop[_b].y) <= 1.0f && (float){accessor}drop[_a].x < (float){accessor}drop[_b].x);\n'
+                    f'            _miao_dk[_a] = _a_is_zl ? "ZL" : "L";\n'
+                    f'            _miao_dk[_b] = _a_is_zl ? "L"  : "ZL";\n'
+                    f'        }}\n'
+                    f'        if (_nr == 2) {{\n'
+                    f'            int _a = _r_idx[0], _b = _r_idx[1];\n'
+                    f'            int _a_is_zr = ((float){accessor}drop[_a].y < (float){accessor}drop[_b].y - 1.0f) || (miao_absf((float){accessor}drop[_a].y - (float){accessor}drop[_b].y) <= 1.0f && (float){accessor}drop[_a].x > (float){accessor}drop[_b].x);\n'
+                    f'            _miao_dk[_a] = _a_is_zr ? "ZR" : "R";\n'
+                    f'            _miao_dk[_b] = _a_is_zr ? "R"  : "ZR";\n'
+                    f'        }}\n'
+                    f'        for (int _di = 0; _di < 4; _di++) {{\n'
+                    f'            if (miao_lookup_touch_offset(_miao_dk[_di], &_mdx, &_mdy)) {{\n'
+                    f'                {accessor}drop[_di].x = miao_clampf((float){accessor}drop[_di].x + _mdx * {w_expr}, 20.0f, {w_expr} - 20.0f);\n'
+                    f'                {accessor}drop[_di].y = miao_clampf((float){accessor}drop[_di].y + _mdy * {h_expr}, 20.0f, {h_expr} - 20.0f);\n'
+                    f'            }}\n'
+                    f'        }}\n'
+                    f'    }}'
+                )
+                matched_desc.append("drop[4]->ZL/L/ZR/R(auto)")
+            continue
+
+        # 3) Mảng CGPoint click[2] -> L3, R3 (tự phân trái/phải theo tọa độ x)
+        if fname == "click" and ftype == "CGPoint" and arr_sz == "2":
+            stmts.append(
+                f'    for (int _ci = 0; _ci < 2; _ci++) {{\n'
+                f'        const char *_ck = ((float){accessor}click[_ci].x < ({w_expr}) * 0.5f) ? "L3" : "R3";\n'
+                f'        if (miao_lookup_touch_offset(_ck, &_mdx, &_mdy)) {{\n'
+                f'            {accessor}click[_ci].x = miao_clampf((float){accessor}click[_ci].x + _mdx * {w_expr}, 20.0f, {w_expr} - 20.0f);\n'
+                f'            {accessor}click[_ci].y = miao_clampf((float){accessor}click[_ci].y + _mdy * {h_expr}, 20.0f, {h_expr} - 20.0f);\n'
+                f'        }}\n'
+                f'    }}'
+            )
+            matched_desc.append("click[2]->L3/R3")
+            continue
+
+        # 4) Mảng CGRect pill[2] -> MINUS, PLUS (tự phân trái/phải theo tâm CGRect)
+        if fname == "pill" and ftype == "CGRect" and arr_sz == "2":
+            stmts.append(
+                f'    for (int _pi = 0; _pi < 2; _pi++) {{\n'
+                f'        float _pmx = (float)({accessor}pill[_pi].origin.x + {accessor}pill[_pi].size.width * 0.5);\n'
+                f'        const char *_pk = (_pmx < ({w_expr}) * 0.5f) ? "MINUS" : "PLUS";\n'
+                f'        if (miao_lookup_touch_offset(_pk, &_mdx, &_mdy)) {{\n'
+                f'            {accessor}pill[_pi].origin.x = miao_clampf((float){accessor}pill[_pi].origin.x + _mdx * {w_expr}, 4.0f, {w_expr} - 24.0f);\n'
+                f'            {accessor}pill[_pi].origin.y = miao_clampf((float){accessor}pill[_pi].origin.y + _mdy * {h_expr}, 4.0f, {h_expr} - 24.0f);\n'
+                f'        }}\n'
+                f'    }}'
+            )
+            matched_desc.append("pill[2]->MINUS/PLUS")
+            continue
+
+        # 5) Mảng CGPoint faceKey[4] + BOOL faceSplit -> A, B, X, Y tách rời hoàn toàn!
+        if fname == "faceKey" and ftype == "CGPoint" and arr_sz == "4" and has_face_split:
+            c_face = ", ".join(f'"{k}"' for k in face_order)
+            stmts.append(
+                f'    {{\n'
+                f'        float _fax = 0, _fay = 0, _fbx = 0, _fby = 0, _fxx = 0, _fxy = 0, _fyx = 0, _fyy = 0;\n'
+                f'        int _ha = miao_lookup_touch_offset("A", &_fax, &_fay);\n'
+                f'        int _hb = miao_lookup_touch_offset("B", &_fbx, &_fby);\n'
+                f'        int _hx = miao_lookup_touch_offset("X", &_fxx, &_fxy);\n'
+                f'        int _hy = miao_lookup_touch_offset("Y", &_fyx, &_fyy);\n'
+                f'        if (_ha || _hb || _hx || _hy) {{\n'
+                f'            static const char *_miao_fk[4] = {{ {c_face} }};\n'
+                f'            int _fk_ready = (({accessor}faceKey[0].x != 0 || {accessor}faceKey[0].y != 0) && ({accessor}faceKey[1].x != 0 || {accessor}faceKey[1].y != 0));\n'
+                f'            if (!_fk_ready) {{\n'
+                f'                for (int _fi = 0; _fi < 4; _fi++) {{\n'
+                f'                    const char *_k = _miao_fk[_fi];\n'
+                f'                    CGFloat _ox = 0, _oy = 0;\n'
+                f'                    if (_k[0] == \'A\') _ox = {accessor}faceGap;\n'
+                f'                    else if (_k[0] == \'Y\') _ox = -{accessor}faceGap;\n'
+                f'                    else if (_k[0] == \'B\') _oy = {accessor}faceGap;\n'
+                f'                    else if (_k[0] == \'X\') _oy = -{accessor}faceGap;\n'
+                f'                    {accessor}faceKey[_fi].x = {accessor}face.x + _ox;\n'
+                f'                    {accessor}faceKey[_fi].y = {accessor}face.y + _oy;\n'
+                f'                }}\n'
+                f'            }}\n'
+                f'            for (int _fi = 0; _fi < 4; _fi++) {{\n'
+                f'                const char *_k = _miao_fk[_fi];\n'
+                f'                if (_fk_ready) {{\n'
+                f'                    float _rx = (float)({accessor}faceKey[_fi].x - {accessor}face.x);\n'
+                f'                    float _ry = (float)({accessor}faceKey[_fi].y - {accessor}face.y);\n'
+                f'                    if (miao_absf(_rx) >= miao_absf(_ry)) _k = (_rx >= 0.0f) ? "A" : "Y";\n'
+                f'                    else _k = (_ry >= 0.0f) ? "B" : "X";\n'
+                f'                }}\n'
+                f'                if (miao_lookup_touch_offset(_k, &_mdx, &_mdy)) {{\n'
+                f'                    {accessor}faceKey[_fi].x = miao_clampf((float){accessor}faceKey[_fi].x + _mdx * {w_expr}, 20.0f, {w_expr} - 20.0f);\n'
+                f'                    {accessor}faceKey[_fi].y = miao_clampf((float){accessor}faceKey[_fi].y + _mdy * {h_expr}, 20.0f, {h_expr} - 20.0f);\n'
+                f'                }}\n'
+                f'            }}\n'
+                f'            {accessor}faceSplit = YES;\n'
+                f'        }}\n'
+                f'    }}'
+            )
+            matched_desc.append(f"faceKey[4]+faceSplit->A/B/X/Y")
+            continue
+
+        # 6) Fallback tổng quát cho struct con đơn
         if arr_sz is None and ftype in structs:
             sub_fields = structs[ftype]
             key_id = _field_key(fname)
@@ -288,15 +467,10 @@ def _build_shift_stmts_from_struct(
                             break
             continue
 
-        # 3) Mảng struct nút (VD: DmPadKey keys[16], DmPadBtn btns[...], ...)
+        # 7) Fallback tổng quát cho mảng struct nút
         if arr_sz is not None and ftype in structs:
             sub_fields = structs[ftype]
-            pos_field = None
-            pos_type = None
-            lbl_field = None
-            bit_field = None
-            x_flat = None
-            y_flat = None
+            pos_field = pos_type = lbl_field = bit_field = x_flat = y_flat = None
             for s_type, s_name, s_arr in sub_fields:
                 if s_arr is not None:
                     continue
@@ -313,7 +487,6 @@ def _build_shift_stmts_from_struct(
                     y_flat = s_name
 
             if (pos_field or (x_flat and y_flat)) and (lbl_field or bit_field):
-                # Xác định giới hạn vòng lặp (ưu tiên biến count nếu tên gần giống, không thì dùng arr_sz)
                 loop_lim = arr_sz
                 for cc in count_candidates:
                     if fname.lower().rstrip("s") in cc.lower() or cc.lower() in ("count", "nkeys", "n_keys", "nbtns", "n_btns"):
@@ -399,10 +572,8 @@ def patch_pad_geometry(engine_dir: Path) -> None:
         return
 
     structs = _parse_structs(orig)
+    face_order, drop_order = _detect_array_orders(ios_src, orig)
     print(f"[TOUCH] Các struct tìm thấy trong DmPadGeometry.h: {list(structs.keys())}")
-    for sn, sfields in structs.items():
-        if "pad" in sn.lower() or "geo" in sn.lower() or "key" in sn.lower() or "btn" in sn.lower():
-            print(f"[TOUCH]   struct {sn}: {[(t, n, a) for t, n, a in sfields]}")
 
     fn_sigs = []
     fn_iter = re.finditer(
@@ -426,7 +597,6 @@ def patch_pad_geometry(engine_dir: Path) -> None:
             continue
         fn_body = orig[fn_open + 1 : fn_close]
 
-        # Xác định chiều rộng / cao từ tham số hàm
         w_expr, h_expr = "852.0f", "393.0f"
         m_rect_p = re.search(r"\bCGRect\s+([A-Za-z_]\w*)", fn_params)
         m_size_p = re.search(r"\bCGSize\s+([A-Za-z_]\w*)", fn_params)
@@ -441,7 +611,6 @@ def patch_pad_geometry(engine_dir: Path) -> None:
             if m_wh:
                 w_expr, h_expr = f"(float){m_wh.group(1)}", f"(float){m_wh.group(2)}"
 
-        # Xác định biến struct kết quả (return g; hoặc out-param *g)
         accessor = None
         struct_type_name = None
         insert_pos = None
@@ -464,12 +633,14 @@ def patch_pad_geometry(engine_dir: Path) -> None:
         if not accessor or not struct_type_name or insert_pos is None:
             continue
 
-        stmts, matched_desc = _build_shift_stmts_from_struct(accessor, struct_type_name, structs, w_expr, h_expr)
+        stmts, matched_desc = _build_shift_stmts_from_struct(
+            accessor, struct_type_name, structs, w_expr, h_expr, face_order, drop_order
+        )
         if not stmts:
             continue
 
         inject_block = (
-            "\n    // === MIAO_TOUCH_POS_APPLY (v2.6) ===\n"
+            "\n    // === MIAO_TOUCH_POS_APPLY (v2.7) ===\n"
             "    float _mdx = 0.0f, _mdy = 0.0f;\n"
             + "\n".join(stmts)
             + "\n    // === END MIAO_TOUCH_POS_APPLY ===\n"
@@ -479,7 +650,6 @@ def patch_pad_geometry(engine_dir: Path) -> None:
 
         geom_h.write_text(patched, encoding="utf-8")
 
-        # Kiểm tra biên dịch bằng clang (nếu chạy trên macOS Codemagic có xcrun/clang)
         clang_ok = True
         if shutil.which("xcrun"):
             res = subprocess.run(
@@ -492,7 +662,7 @@ def patch_pad_geometry(engine_dir: Path) -> None:
                 geom_h.write_text(orig, encoding="utf-8")
                 clang_ok = False
         if clang_ok:
-            print(f"[TOUCH] Đã tiêm hook tọa độ DM_MIAO_TOUCH_POS ({len(matched_desc)} mục: {', '.join(matched_desc)}) vào {fn_name}() trong DmPadGeometry.h — clang OK!")
+            print(f"[TOUCH] Đã tiêm hook tọa độ DM_MIAO_TOUCH_POS v2.7 ({len(matched_desc)} nhóm: {', '.join(matched_desc)}) vào {fn_name}() trong DmPadGeometry.h — clang OK!")
             return
 
     print(f"[TOUCH] Không khớp hàm/trường nào trong DmPadGeometry.h (các hàm thấy: {fn_sigs}) — giữ nguyên bản gốc để build sạch.")

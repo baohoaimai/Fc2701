@@ -269,9 +269,11 @@ def patch_main_m_presets(engine_dir: Path) -> None:
         return
 
     hook_lines = [
-        "// MIAO_PRESET_HOOK (v2.6 — mặc định 1080p Docked + DM_NO_BC_ASTC=0, fix triệt để đen 3D trên A15/A16)",
+        "// MIAO_PRESET_HOOK (v2.7 — mặc định 1080p + DM_NO_BC_ASTC=0 + DM_NVN_CUT=24/BUSY=0, fix triệt để đen 3D & GPU Hang trên A15/A16)",
         "setenv(\"DM_NO_BC_ASTC\", \"0\", 0);",
         "setenv(\"DM_OPMODE\", \"1\", 0);",
+        "setenv(\"DM_NVN_CUT\", \"24\", 0);",
+        "setenv(\"DM_NVN_CUT_BUSY\", \"0\", 0);",
         "const char *_miao_p = getenv(\"DM_MIAO_PRESET\");",
         "if (_miao_p && strcmp(_miao_p, \"1\") == 0) {",
         "    setenv(\"DM_OPMODE\", \"1\", 1);",
@@ -280,18 +282,24 @@ def patch_main_m_presets(engine_dir: Path) -> None:
         "    setenv(\"DM_NVN_ANISO\", \"0\", 1);",
         "    setenv(\"DM_GUEST_FILE\", \"1\", 1);",
         "    setenv(\"DM_NO_BC_ASTC\", \"0\", 1);",
+        "    setenv(\"DM_NVN_CUT\", \"24\", 1);",
+        "    setenv(\"DM_NVN_CUT_BUSY\", \"0\", 1);",
         "} else if (_miao_p && strcmp(_miao_p, \"2\") == 0) {",
         "    setenv(\"DM_OPMODE\", \"1\", 1);",
         "    setenv(\"DM_FPS_TARGET\", \"60\", 1);",
         "    setenv(\"DM_PRESENT_UPSCALE\", \"off\", 1);",
         "    setenv(\"DM_NVN_ANISO\", \"0\", 1);",
         "    setenv(\"DM_NO_BC_ASTC\", \"0\", 1);",
+        "    setenv(\"DM_NVN_CUT\", \"24\", 1);",
+        "    setenv(\"DM_NVN_CUT_BUSY\", \"0\", 1);",
         "} else if (_miao_p && strcmp(_miao_p, \"3\") == 0) {",
         "    setenv(\"DM_OPMODE\", \"1\", 1);",
         "    setenv(\"DM_FPS_TARGET\", \"60\", 1);",
         "    setenv(\"DM_PRESENT_UPSCALE\", \"off\", 1);",
         "    setenv(\"DM_NVN_ANISO\", \"16\", 1);",
         "    setenv(\"DM_NO_BC_ASTC\", \"0\", 1);",
+        "    setenv(\"DM_NVN_CUT\", \"24\", 1);",
+        "    setenv(\"DM_NVN_CUT_BUSY\", \"0\", 1);",
         "}",
         "const char *_miao_c = getenv(\"DM_MIAO_COLOR\");",
         "const char *_miao_s = getenv(\"DM_MIAO_SHARP\");",
@@ -500,6 +508,8 @@ private final class MiaoPresetState: ObservableObject {
     private init() {
         setenv("DM_NO_BC_ASTC", "0", 0)
         setenv("DM_OPMODE", "1", 0)
+        setenv("DM_NVN_CUT", "24", 0)
+        setenv("DM_NVN_CUT_BUSY", "0", 0)
         if let saved = UserDefaults.standard.string(forKey: key), let v = Int(saved) {
             self.preset = v
         } else {
@@ -510,13 +520,19 @@ private final class MiaoPresetState: ObservableObject {
 
     private func applyPresetToEnv(_ mode: Int) {
         if mode == 0 {
-            // XÓA sạch toàn bộ biến Preset khỏi env.txt & môi trường để hết khóa "Set by an env file"!
+            // XÓA sạch toàn bộ biến Preset khỏi env.txt & môi trường để hết khóa "Set by an env file",
+            // nhưng vẫn giữ DM_NVN_CUT=24 & DM_NVN_CUT_BUSY=0 để chống GPU Hang trên A15/A16!
             for k in Self.managedKeys {
                 unsetenv(k)
             }
-            miaoMergeIntoEnvTxt([:], removeKeys: Self.managedKeys)
+            miaoMergeIntoEnvTxt([
+                "DM_NVN_CUT": "24",
+                "DM_NVN_CUT_BUSY": "0",
+            ], removeKeys: Self.managedKeys)
             setenv("DM_NO_BC_ASTC", "0", 0)
             setenv("DM_OPMODE", "1", 0)
+            setenv("DM_NVN_CUT", "24", 0)
+            setenv("DM_NVN_CUT_BUSY", "0", 0)
             return
         }
 
@@ -531,6 +547,8 @@ private final class MiaoPresetState: ObservableObject {
                 "DM_NVN_ANISO": "0",
                 "DM_GUEST_FILE": "1",
                 "DM_NO_BC_ASTC": "0",
+                "DM_NVN_CUT": "24",
+                "DM_NVN_CUT_BUSY": "0",
             ]
         case 2:
             updates = [
@@ -540,6 +558,8 @@ private final class MiaoPresetState: ObservableObject {
                 "DM_PRESENT_UPSCALE": "off",
                 "DM_NVN_ANISO": "0",
                 "DM_NO_BC_ASTC": "0",
+                "DM_NVN_CUT": "24",
+                "DM_NVN_CUT_BUSY": "0",
             ]
         case 3:
             updates = [
@@ -549,6 +569,8 @@ private final class MiaoPresetState: ObservableObject {
                 "DM_PRESENT_UPSCALE": "off",
                 "DM_NVN_ANISO": "16",
                 "DM_NO_BC_ASTC": "0",
+                "DM_NVN_CUT": "24",
+                "DM_NVN_CUT_BUSY": "0",
             ]
         default:
             return
