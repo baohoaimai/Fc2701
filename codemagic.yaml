@@ -554,79 +554,12 @@ workflows:
           ls -lh "$OUT_DIR/EaSportsFc27.ipa" "$OUT_DIR/romfs.img"
           df -h /
 
-      - name: 5. Stream-Upload to Gofile (Bearer Auth + Print Every Link)
+      - name: 5. Verify Final IPA for Codemagic Artifacts (Skip Gofile)
         script: |
           set -euo pipefail
-          source "$CM_BUILD_DIR/.venv/bin/activate"
-
           OUT_DIR="$CM_BUILD_DIR/final_out"
           [ -f "$OUT_DIR/EaSportsFc27.ipa" ] || { echo "ERROR: Missing EaSportsFc27.ipa in $OUT_DIR"; exit 1; }
-
-          SERVER=$(python3 -c 'import requests; s=(requests.get("https://api.gofile.io/servers",timeout=30).json().get("data",{}).get("servers",[])); print(s[0]["name"] if s else "")' 2>/dev/null || true)
-          if [ -z "$SERVER" ]; then
-            echo "WARNING: Gofile từ chối IP Codemagic — bỏ qua upload Gofile. Hãy tải trực tiếp EaSportsFc27.ipa trong mục Artifacts!"
-            exit 0
-          fi
-          UPLOAD_URL="https://${SERVER}.gofile.io/contents/uploadfile"
-          echo "Using Gofile server: $SERVER"
-
-          FOLDER_ID=""
-          AUTH_TOKEN="${GOFILE_TOKEN:-}"
-          DOWNLOAD_PAGE=""
-
-          upload_one() {
-            local fp="$1"
-            local name
-            name=$(basename "$fp")
-            local size_h
-            size_h=$(du -h "$fp" | cut -f1)
-            local attempt
-            for attempt in 1 2 3; do
-              echo "Uploading $name ($size_h) [try $attempt/3]..."
-              local CURL_ARGS=(-f -sS --max-time 5400 -F "file=@${fp}")
-              if [ -n "$AUTH_TOKEN" ]; then
-                CURL_ARGS+=(-H "Authorization: Bearer ${AUTH_TOKEN}")
-              fi
-              if [ -n "$FOLDER_ID" ]; then
-                CURL_ARGS+=(-F "folderId=${FOLDER_ID}")
-              fi
-              if RESP=$(curl "${CURL_ARGS[@]}" "$UPLOAD_URL"); then
-                STATUS=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status",""))' "$RESP")
-                if [ "$STATUS" = "ok" ]; then
-                  local THIS_PAGE
-                  THIS_PAGE=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["data"].get("downloadPage",""))' "$RESP")
-                  if [ -z "$FOLDER_ID" ]; then
-                    FOLDER_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["data"].get("parentFolder",""))' "$RESP")
-                  fi
-                  if [ -z "$AUTH_TOKEN" ]; then
-                    AUTH_TOKEN=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["data"].get("guestToken",""))' "$RESP")
-                  fi
-                  DOWNLOAD_PAGE="${THIS_PAGE:-$DOWNLOAD_PAGE}"
-                  echo ""
-                  echo "=========================================="
-                  echo "FILE: $name -> $THIS_PAGE"
-                  echo "=========================================="
-                  echo ""
-                  return 0
-                fi
-              fi
-              echo "WARN: Upload failed for $name (try $attempt), retrying in 10s..."
-              sleep 10
-            done
-            echo "ERROR: Upload failed after 3 tries for $name"
-            exit 1
-          }
-
-          upload_one "$OUT_DIR/EaSportsFc27.ipa"
-
-          if [ "${SKIP_ROMFS_UPLOAD:-0}" = "1" ]; then
-            echo "SKIP_ROMFS_UPLOAD=1 -> Bỏ qua upload romfs.img (dùng lại romfs.img 31.73 GB đã có sẵn trên máy)."
-          else
-            [ -f "$OUT_DIR/romfs.img" ] || { echo "ERROR: Missing romfs.img in $OUT_DIR"; exit 1; }
-            upload_one "$OUT_DIR/romfs.img"
-          fi
-
-          echo ""
-          echo "ALL DONE! Download from: $DOWNLOAD_PAGE"
+          ls -lh "$OUT_DIR/EaSportsFc27.ipa"
+          echo "READY: Tải trực tiếp EaSportsFc27.ipa trong mục Artifacts của Codemagic!"
     artifacts:
       - final_out/EaSportsFc27.ipa
