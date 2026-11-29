@@ -175,6 +175,81 @@ workflows:
               main()
           GF_HELPER_EOF
 
+          cat << 'GDRIVE_API_EOF' > /tmp/gdrive_api_dl.py
+          import os, re, subprocess, sys, urllib.parse, requests
+
+          def dl_file(fid, out_dir, token):
+              hdrs = {"Authorization": f"Bearer {token}"}
+              meta = requests.get(
+                  f"https://www.googleapis.com/drive/v3/files/{fid}?fields=name,size,mimeType&supportsAllDrives=true",
+                  headers=hdrs,
+                  timeout=30,
+              )
+              if meta.status_code != 200:
+                  raise SystemExit(f"Drive API meta error ({meta.status_code}) for {fid}: {meta.text[:300]}")
+              j = meta.json()
+              name = j.get("name") or f"{fid}.bin"
+              size_b = int(j.get("size") or 0)
+              os.makedirs(out_dir, exist_ok=True)
+              dst = os.path.join(out_dir, name)
+              print(f"  [Drive API] Downloading {name} ({size_b/1048576:.1f} MB)...", flush=True)
+              url = f"https://www.googleapis.com/drive/v3/files/{fid}?alt=media&supportsAllDrives=true"
+              cmd = [
+                  "curl", "-fSL", "--retry", "5", "--retry-delay", "5", "--connect-timeout", "30",
+                  "-H", f"Authorization: Bearer {token}",
+                  "-o", dst, url,
+              ]
+              subprocess.run(cmd, check=True)
+              if not os.path.isfile(dst) or os.path.getsize(dst) == 0:
+                  raise SystemExit(f"Downloaded file {name} is empty!")
+
+          def dl_folder(folder_id, out_dir, token):
+              hdrs = {"Authorization": f"Bearer {token}"}
+              q = urllib.parse.quote(f"'{folder_id}' in parents and trashed = false")
+              page_token = ""
+              count = 0
+              while True:
+                  u = (
+                      f"https://www.googleapis.com/drive/v3/files?q={q}"
+                      f"&fields=nextPageToken,files(id,name,mimeType)&pageSize=100"
+                      f"&supportsAllDrives=true&includeItemsFromAllDrives=true"
+                  )
+                  if page_token:
+                      u += f"&pageToken={urllib.parse.quote(page_token)}"
+                  r = requests.get(u, headers=hdrs, timeout=30)
+                  if r.status_code != 200:
+                      raise SystemExit(f"Drive API folder list error ({r.status_code}): {r.text[:300]}")
+                  data = r.json()
+                  for f in data.get("files", []):
+                      if f.get("mimeType") == "application/vnd.google-apps.folder":
+                          continue
+                      dl_file(f["id"], out_dir, token)
+                      count += 1
+                  page_token = data.get("nextPageToken", "")
+                  if not page_token:
+                      break
+              if count == 0:
+                  raise SystemExit(f"Drive folder {folder_id} is empty or inaccessible!")
+
+          def main():
+              url, out_dir = sys.argv[1], sys.argv[2]
+              token = os.environ.get("GDRIVE_ACCESS_TOKEN", "").strip()
+              if not token:
+                  raise SystemExit("GDRIVE_ACCESS_TOKEN is empty!")
+              m_folder = re.search(r"/folders/([^/?#]+)", url)
+              if m_folder:
+                  dl_folder(m_folder.group(1), out_dir, token)
+                  return
+              m_file = re.search(r"/file/d/([^/?#]+)|[?&]id=([^&#]+)", url)
+              if not m_file:
+                  raise SystemExit(f"Cannot extract Drive ID from: {url}")
+              fid = m_file.group(1) or m_file.group(2)
+              dl_file(fid, out_dir, token)
+
+          if __name__ == "__main__":
+              main()
+          GDRIVE_API_EOF
+
           download_one_url() {
             local url="$1"
             local out_dir="$2"
@@ -182,16 +257,27 @@ workflows:
             if [[ "$url" == *"gofile.io/d/"* ]]; then
               python3 /tmp/gf_dl.py "$url" "$out_dir" || \
                 (cd "$CM_BUILD_DIR/gf_dl" && env -u GF_TOKEN GF_DOWNLOAD_DIR="$out_dir" uv run gofile-downloader.py "$url")
+            elif [[ "$url" == *"drive.google.com"* ]] && [ -n "${GDRIVE_ACCESS_TOKEN:-}" ]; then
+              python3 /tmp/gdrive_api_dl.py "$url" "$out_dir"
             elif [[ "$url" == *"drive.google.com/drive/folders/"* ]]; then
-              gdown --folder --continue --retries 5 "$url" -O "$out_dir/"
+              echo "  [gdown folder] -> $out_dir"
+              gdown -q --folder --retries 5 "$url" -O "$out_dir/" 2>&1
             elif [[ "$url" == *"drive.google.com"* ]]; then
-              gdown --continue --retries 5 "$url" -O "$out_dir/"
+              local gid
+              gid=$(python3 -c 'import re,sys; u=sys.argv[1]; m=re.search(r"/file/d/([^/?#]+)|[?&]id=([^&#]+)", u); print((m.group(1) or m.group(2)) if m else "")' "$url")
+              if [ -n "$gid" ]; then
+                url="https://drive.google.com/uc?id=${gid}"
+              fi
+              echo "  [gdown file] -> $out_dir (id=${gid:-raw})"
+              gdown -q --retries 5 "$url" -O "$out_dir/" 2>&1
             else
               local fname
               fname=$(basename "${url%%\?*}")
               [ -n "$fname" ] || fname="downloaded_file"
-              curl -fL --http1.1 --retry 5 --retry-delay 5 "$url" -o "$out_dir/$fname"
+              echo "  [curl] -> $out_dir/$fname"
+              curl -fSL --http1.1 --retry 5 --retry-delay 5 "$url" -o "$out_dir/$fname" 2>&1
             fi
+            echo "  [OK] $(ls -lh "$out_dir" | tail -n +2 | tr '\n' ' ')"
           }
 
           download_multi() {
