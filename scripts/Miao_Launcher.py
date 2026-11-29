@@ -667,73 +667,71 @@ private struct MiaoTouchControlItem: Identifiable {
 
 private final class MiaoTouchPosState: ObservableObject {
     static let shared = MiaoTouchPosState()
-    private let udKey = "miao_touch_pos_v26"
+    private let udKey = "miao_touch_abs_v29"
 
     static let items: [MiaoTouchControlItem] = [
-        .init(id: "ZL",    title: "ZL",    baseX: 0.11, baseY: 0.14, base2DX: 0.11, base2DY: 0.14, size: 46, only3D: false),
-        .init(id: "L3",    title: "L3",    baseX: 0.18, baseY: 0.14, base2DX: 0.18, base2DY: 0.14, size: 38, only3D: true),
-        .init(id: "L",     title: "L",     baseX: 0.11, baseY: 0.30, base2DX: 0.11, base2DY: 0.30, size: 46, only3D: false),
+        .init(id: "ZL",    title: "ZL",    baseX: 0.10, baseY: 0.14, base2DX: 0.10, base2DY: 0.14, size: 46, only3D: false),
+        .init(id: "L",     title: "L",     baseX: 0.10, baseY: 0.30, base2DX: 0.10, base2DY: 0.30, size: 46, only3D: false),
+        .init(id: "L3",    title: "L3",    baseX: 0.19, baseY: 0.14, base2DX: 0.19, base2DY: 0.14, size: 38, only3D: true),
         .init(id: "MINUS", title: "-",     baseX: 0.44, baseY: 0.12, base2DX: 0.44, base2DY: 0.12, size: 36, only3D: false),
         .init(id: "PLUS",  title: "+",     baseX: 0.56, baseY: 0.12, base2DX: 0.56, base2DY: 0.12, size: 36, only3D: false),
         .init(id: "STICK", title: "Stick", baseX: 0.15, baseY: 0.72, base2DX: 0.15, base2DY: 0.72, size: 84, only3D: true),
         .init(id: "DPAD",  title: "D-Pad", baseX: 0.29, baseY: 0.78, base2DX: 0.16, base2DY: 0.74, size: 68, only3D: false),
-        .init(id: "R3",    title: "R3",    baseX: 0.82, baseY: 0.14, base2DX: 0.82, base2DY: 0.14, size: 38, only3D: true),
-        .init(id: "ZR",    title: "ZR",    baseX: 0.89, baseY: 0.14, base2DX: 0.89, base2DY: 0.14, size: 46, only3D: false),
-        .init(id: "R",     title: "R",     baseX: 0.89, baseY: 0.30, base2DX: 0.89, base2DY: 0.30, size: 46, only3D: false),
+        .init(id: "R3",    title: "R3",    baseX: 0.81, baseY: 0.14, base2DX: 0.81, base2DY: 0.14, size: 38, only3D: true),
+        .init(id: "ZR",    title: "ZR",    baseX: 0.90, baseY: 0.14, base2DX: 0.90, base2DY: 0.14, size: 46, only3D: false),
+        .init(id: "R",     title: "R",     baseX: 0.90, baseY: 0.30, base2DX: 0.90, base2DY: 0.30, size: 46, only3D: false),
         .init(id: "X",     title: "X",     baseX: 0.88, baseY: 0.62, base2DX: 0.88, base2DY: 0.62, size: 46, only3D: false),
         .init(id: "Y",     title: "Y",     baseX: 0.81, baseY: 0.74, base2DX: 0.81, base2DY: 0.74, size: 46, only3D: false),
         .init(id: "A",     title: "A",     baseX: 0.94, baseY: 0.74, base2DX: 0.94, base2DY: 0.74, size: 46, only3D: false),
         .init(id: "B",     title: "B",     baseX: 0.88, baseY: 0.86, base2DX: 0.88, base2DY: 0.86, size: 46, only3D: false),
     ]
 
-    // Lưu độ lệch (dx, dy) theo tỷ lệ màn hình (-0.45 ... +0.45)
-    @Published var offsets: [String: [Double]] = [:] {
+    // Lưu TỌA ĐỘ TUYỆT ĐỐI (tx, ty) theo tỷ lệ màn hình (0.03 ... 0.97) — kéo tới đâu vào game hiện đúng tọa độ đó!
+    @Published var positions: [String: [Double]] = [:] {
         didSet { persistAndExport() }
     }
 
     private init() {
         if let saved = UserDefaults.standard.dictionary(forKey: udKey) as? [String: [Double]] {
-            self.offsets = saved
+            self.positions = saved
         }
         persistAndExport()
     }
 
-    func offset(for id: String) -> CGSize {
-        guard let arr = offsets[id], arr.count == 2 else { return .zero }
-        return CGSize(width: arr[0], height: arr[1])
+    func position(for item: MiaoTouchControlItem, is3D: Bool) -> CGPoint {
+        if let arr = positions[item.id], arr.count == 2 {
+            return CGPoint(x: arr[0], y: arr[1])
+        }
+        return CGPoint(x: is3D ? item.baseX : item.base2DX, y: is3D ? item.baseY : item.base2DY)
     }
 
-    func setOffset(_ sz: CGSize, for id: String) {
-        let dx = max(-0.45, min(0.45, Double(sz.width)))
-        let dy = max(-0.45, min(0.45, Double(sz.height)))
-        var next = offsets
-        if abs(dx) < 0.005 && abs(dy) < 0.005 {
-            next.removeValue(forKey: id)
-        } else {
-            next[id] = [dx, dy]
-        }
-        offsets = next
+    func setPosition(_ pt: CGPoint, for id: String) {
+        let tx = max(0.03, min(0.97, Double(pt.x)))
+        let ty = max(0.05, min(0.95, Double(pt.y)))
+        var next = positions
+        next[id] = [tx, ty]
+        positions = next
     }
 
     func resetAll() {
-        offsets = [:]
+        positions = [:]
     }
 
     var summaryText: String {
-        offsets.isEmpty ? "Mặc định" : "Đã chỉnh \(offsets.count) nút"
+        positions.isEmpty ? "Mặc định" : "Đã chỉnh \(positions.count) nút"
     }
 
     private func persistAndExport() {
-        UserDefaults.standard.set(offsets, forKey: udKey)
+        UserDefaults.standard.set(positions, forKey: udKey)
         let parts = Self.items.compactMap { item -> String? in
-            guard let arr = offsets[item.id], arr.count == 2 else { return nil }
+            guard let arr = positions[item.id], arr.count == 2 else { return nil }
             return String(format: "%@:%.4f,%.4f", item.id, arr[0], arr[1])
         }
         if parts.isEmpty {
             unsetenv("DM_MIAO_TOUCH_POS")
             miaoMergeIntoEnvTxt([:], removeKeys: ["DM_MIAO_TOUCH_POS"])
         } else {
-            let val = parts.joined(separator: ";")
+            let val = "ABS;" + parts.joined(separator: ";")
             setenv("DM_MIAO_TOUCH_POS", val, 1)
             miaoMergeIntoEnvTxt(["DM_MIAO_TOUCH_POS": val])
         }
@@ -792,14 +790,12 @@ private struct MiaoTouchArrangeView: View {
                 .background(.ultraThinMaterial, in: Capsule())
                 .position(x: w * 0.5, y: 26)
 
-                // 14 cụm nút cảm ứng kéo thả tự do (2D & 3D)
+                // 14 cụm nút cảm ứng kéo thả tự do (2D & 3D) — lưu tọa độ tuyệt đối ABS!
                 ForEach(visibleItems) { item in
-                    let bx = is3DMode ? item.baseX : item.base2DX
-                    let by = is3DMode ? item.baseY : item.base2DY
-                    let saved = state.offset(for: item.id)
+                    let basePt = state.position(for: item, is3D: is3DMode)
                     let live = activeDrag[item.id] ?? .zero
-                    let px = max(24, min(w - 24, (bx + saved.width) * w + live.width))
-                    let py = max(50, min(h - 24, (by + saved.height) * h + live.height))
+                    let px = max(24, min(w - 24, basePt.x * w + live.width))
+                    let py = max(50, min(h - 24, basePt.y * h + live.height))
 
                     ZStack {
                         Circle()
@@ -817,9 +813,9 @@ private struct MiaoTouchArrangeView: View {
                                 activeDrag[item.id] = val.translation
                             }
                             .onEnded { val in
-                                let newDx = saved.width + val.translation.width / max(w, 1)
-                                let newDy = saved.height + val.translation.height / max(h, 1)
-                                state.setOffset(CGSize(width: newDx, height: newDy), for: item.id)
+                                let finalX = max(24, min(w - 24, basePt.x * w + val.translation.width))
+                                let finalY = max(50, min(h - 24, basePt.y * h + val.translation.height))
+                                state.setPosition(CGPoint(x: finalX / max(w, 1), y: finalY / max(h, 1)), for: item.id)
                                 activeDrag[item.id] = .zero
                             }
                     )

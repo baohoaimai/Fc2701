@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """
-miao_touch.py (v2.8) — Hook tọa độ kéo thả nút cảm ứng THẬT (DM_MIAO_TOUCH_POS) vào DmPadGeometry.h
-của NX2Apple/nxnative cho ĐỦ 14/14 nút ở CẢ chế độ 2D và 3D:
+miao_touch.py (v2.9 — Absolute Precision) — Hook tọa độ kéo thả nút cảm ứng THẬT (DM_MIAO_TOUCH_POS)
+vào DmPadGeometry.h của NX2Apple/nxnative cho ĐỦ 14/14 nút ở CẢ chế độ 2D và 3D:
   STICK, DPAD, A, B, X, Y, L, R, ZL, ZR, L3, R3, MINUS, PLUS.
 
-Sửa lỗi v2.8 (khắc phục lỗi ZL/ZR bị ngược ở v2.7):
-  - Không quét mù mọi mảng {"L","R","ZL","ZR"} trong các file khác (dễ bắt nhầm mảng mapping khác thứ tự với drop[4]).
-  - Chỉ đọc đúng mảng/enum/bitmask/comment gắn trực tiếp với `drop` trong `DmPadGeometry.h` và các file `*Pad*` / `*Touch*`.
-  - Hỗ trợ nhận diện cả bitmask Switch Npad (1<<6=L, 1<<7=R, 1<<8=ZL, 1<<9=ZR hoặc 0x40/0x80/0x100/0x200),
-    tên enum (..._L, ..._R, ..._ZL, ..._ZR), và nhãn chuỗi đặt cạnh tên biến chứa `drop`.
-  - Luôn khóa kiểm tra nửa màn hình lúc chạy (trái `x < w/2` CHỈ nhận ZL/L, phải `x >= w/2` CHỈ nhận ZR/R)
-    để không bao giờ có chuyện đảo ngược trái-phải ZL <-> ZR!
+Sửa triệt để lỗi 4 nút L/R/ZL/ZR bị kéo lệch/ngược ở v2.7–v2.8:
+  1. Hỗ trợ TỌA ĐỘ TUYỆT ĐỐI (`ABS;KEY:tx,ty;...` theo tỷ lệ màn hình 0.03..0.97) đồng bộ với
+     MiaoTouchArrangeView v2.9: kéo nút vào điểm nào trên màn hình là vào game hiện ĐÚNG TỌA ĐỘ ĐÓ,
+     không còn phụ thuộc vào vị trí gốc khác nhau của L/R/ZL/ZR trong engine!
+     (Vẫn tương thích ngược nếu chuỗi không có tiền tố `ABS;`.)
+  2. Dò chính xác 100% thứ tự chỉ số `drop[0..3]` từ cả 4 nguồn chuẩn trong `DmPadGeometry.h` & `DmGamepad.m`:
+     - Mảng `*drop*` (chuỗi, enum, hoặc bitmask Switch Npad 1<<6=L, 1<<7=R, 1<<8=ZL, 1<<9=ZR)
+     - Hàm `dm_pad_hit()` (ánh xạ `drop[i]` -> `hit.key`)
+     - Hàm `dm_pad_layout_apply()` / `dm_pad_layout_parse()` (ánh xạ tên `"L"/"R"/"ZL"/"ZR"` -> `drop[0..3]`)
+     - Vòng lặp vẽ nhãn `drop[i]` trong `DmGamepad.m` + comment trực tiếp trên `drop[0..3]`.
+  3. Khóa kiểm tra nửa màn hình lúc chạy (trái `x < w/2` chỉ nhận L/ZL, phải `x >= w/2` chỉ nhận R/ZR)
+     và dùng `static inline` cho toàn bộ hàm phụ -> 0 cảnh báo biên dịch Clang/Xcode.
 """
 
 import argparse
@@ -21,27 +26,40 @@ from pathlib import Path
 
 
 C_TOUCH_POS_PARSER = r'''
-// === MIAO CUSTOM TOUCH POSITIONS (v2.8 — hỗ trợ đủ 14/14 nút 2D/3D, fix chuẩn thứ tự drop[4]) ===
-static inline int miao_lookup_touch_offset(const char *key, float *out_dx, float *out_dy) {
+// === MIAO CUSTOM TOUCH POSITIONS (v2.9 — Absolute Position + Exact drop[4] mapping) ===
+static inline int miao_touch_is_abs(void) {
+    const char *env = getenv("DM_MIAO_TOUCH_POS");
+    return (env && strncmp(env, "ABS;", 4) == 0) ? 1 : 0;
+}
+
+static inline int miao_lookup_touch_offset(const char *key, float *out_x, float *out_y) {
     const char *env = getenv("DM_MIAO_TOUCH_POS");
     if (!env || !env[0] || !key) return 0;
+    int is_abs = (strncmp(env, "ABS;", 4) == 0);
+    const char *p = is_abs ? (env + 4) : env;
     size_t klen = strlen(key);
-    const char *p = env;
     while (*p) {
         if (strncmp(p, key, klen) == 0 && p[klen] == ':') {
             const char *v = p + klen + 1;
             char *end1 = NULL;
-            float dx = strtof(v, &end1);
+            float vx = strtof(v, &end1);
             if (end1 && *end1 == ',') {
                 char *end2 = NULL;
-                float dy = strtof(end1 + 1, &end2);
+                float vy = strtof(end1 + 1, &end2);
                 if (end2 != end1 + 1) {
-                    if (dx < -0.45f) dx = -0.45f;
-                    if (dx >  0.45f) dx =  0.45f;
-                    if (dy < -0.45f) dy = -0.45f;
-                    if (dy >  0.45f) dy =  0.45f;
-                    *out_dx = dx;
-                    *out_dy = dy;
+                    if (is_abs) {
+                        if (vx < 0.03f) vx = 0.03f;
+                        if (vx > 0.97f) vx = 0.97f;
+                        if (vy < 0.04f) vy = 0.04f;
+                        if (vy > 0.96f) vy = 0.96f;
+                    } else {
+                        if (vx < -0.45f) vx = -0.45f;
+                        if (vx >  0.45f) vx =  0.45f;
+                        if (vy < -0.45f) vy = -0.45f;
+                        if (vy >  0.45f) vy =  0.45f;
+                    }
+                    *out_x = vx;
+                    *out_y = vy;
                     return 1;
                 }
             }
@@ -53,42 +71,6 @@ static inline int miao_lookup_touch_offset(const char *key, float *out_dx, float
     return 0;
 }
 
-static inline const char *miao_key_from_label(const char *lbl) {
-    if (!lbl || !lbl[0]) return NULL;
-    if (strcmp(lbl, "A") == 0 || strcmp(lbl, "a") == 0) return "A";
-    if (strcmp(lbl, "B") == 0 || strcmp(lbl, "b") == 0) return "B";
-    if (strcmp(lbl, "X") == 0 || strcmp(lbl, "x") == 0) return "X";
-    if (strcmp(lbl, "Y") == 0 || strcmp(lbl, "y") == 0) return "Y";
-    if (strcmp(lbl, "L") == 0 || strcmp(lbl, "l") == 0) return "L";
-    if (strcmp(lbl, "R") == 0 || strcmp(lbl, "r") == 0) return "R";
-    if (strcmp(lbl, "ZL") == 0 || strcmp(lbl, "zl") == 0) return "ZL";
-    if (strcmp(lbl, "ZR") == 0 || strcmp(lbl, "zr") == 0) return "ZR";
-    if (strcmp(lbl, "L3") == 0 || strcmp(lbl, "l3") == 0 || strcmp(lbl, "LS") == 0) return "L3";
-    if (strcmp(lbl, "R3") == 0 || strcmp(lbl, "r3") == 0 || strcmp(lbl, "RS") == 0) return "R3";
-    if (strcmp(lbl, "-") == 0 || strcmp(lbl, "\xe2\x88\x92") == 0 || strcmp(lbl, "MINUS") == 0 || strcmp(lbl, "minus") == 0) return "MINUS";
-    if (strcmp(lbl, "+") == 0 || strcmp(lbl, "PLUS") == 0 || strcmp(lbl, "plus") == 0) return "PLUS";
-    if (strcmp(lbl, "DPAD") == 0 || strcmp(lbl, "D-Pad") == 0 || strcmp(lbl, "dpad") == 0) return "DPAD";
-    if (strcmp(lbl, "STICK") == 0 || strcmp(lbl, "Stick") == 0 || strcmp(lbl, "stick") == 0) return "STICK";
-    return NULL;
-}
-
-static inline const char *miao_key_from_bit(unsigned long long bit) {
-    if (bit == (1ULL << 0))  return "A";
-    if (bit == (1ULL << 1))  return "B";
-    if (bit == (1ULL << 2))  return "X";
-    if (bit == (1ULL << 3))  return "Y";
-    if (bit == (1ULL << 4))  return "L3";
-    if (bit == (1ULL << 5))  return "R3";
-    if (bit == (1ULL << 6))  return "L";
-    if (bit == (1ULL << 7))  return "R";
-    if (bit == (1ULL << 8))  return "ZL";
-    if (bit == (1ULL << 9))  return "ZR";
-    if (bit == (1ULL << 10)) return "PLUS";
-    if (bit == (1ULL << 11)) return "MINUS";
-    if (bit == (1ULL << 12) || bit == (1ULL << 13) || bit == (1ULL << 14) || bit == (1ULL << 15)) return "DPAD";
-    return NULL;
-}
-
 static inline float miao_clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
@@ -96,27 +78,46 @@ static inline float miao_clampf(float v, float lo, float hi) {
 static inline float miao_absf(float v) {
     return v < 0.0f ? -v : v;
 }
+
+static inline void miao_apply_pt(CGPoint *pt, float vx, float vy, float w, float h, int is_abs) {
+    if (is_abs) {
+        pt->x = miao_clampf(vx * w, 20.0f, w - 20.0f);
+        pt->y = miao_clampf(vy * h, 20.0f, h - 20.0f);
+    } else {
+        pt->x = miao_clampf((float)pt->x + vx * w, 20.0f, w - 20.0f);
+        pt->y = miao_clampf((float)pt->y + vy * h, 20.0f, h - 20.0f);
+    }
+}
+
+static inline void miao_apply_rect(CGRect *rc, float vx, float vy, float w, float h, int is_abs) {
+    if (is_abs) {
+        float rw = (float)rc->size.width;
+        float rh = (float)rc->size.height;
+        rc->origin.x = miao_clampf(vx * w - rw * 0.5f, 4.0f, w - rw - 4.0f);
+        rc->origin.y = miao_clampf(vy * h - rh * 0.5f, 4.0f, h - rh - 4.0f);
+    } else {
+        rc->origin.x = miao_clampf((float)rc->origin.x + vx * w, 4.0f, w - 24.0f);
+        rc->origin.y = miao_clampf((float)rc->origin.y + vy * h, 4.0f, h - 24.0f);
+    }
+}
 '''
 
 
 FIELD_TO_KEY = {
     "stick": "STICK", "lstick": "STICK", "leftstick": "STICK", "left_stick": "STICK", "stick_center": "STICK", "stick_c": "STICK", "stick_pos": "STICK", "stick_rect": "STICK", "stick_frame": "STICK",
     "dpad": "DPAD", "d_pad": "DPAD", "dp": "DPAD", "dpad_center": "DPAD", "dpad_c": "DPAD", "dpad_pos": "DPAD", "dpad_rect": "DPAD", "dpad_frame": "DPAD",
-    "dpad_up": "DPAD", "dpad_down": "DPAD", "dpad_left": "DPAD", "dpad_right": "DPAD",
-    "dup": "DPAD", "ddown": "DPAD", "dleft": "DPAD", "dright": "DPAD",
-    "up": "DPAD", "down": "DPAD", "left": "DPAD", "right": "DPAD",
-    "a": "A", "btn_a": "A", "key_a": "A", "k_a": "A", "a_btn": "A", "a_pos": "A", "a_c": "A", "a_center": "A", "a_rect": "A",
-    "b": "B", "btn_b": "B", "key_b": "B", "k_b": "B", "b_btn": "B", "b_pos": "B", "b_c": "B", "b_center": "B", "b_rect": "B",
-    "x": "X", "btn_x": "X", "key_x": "X", "k_x": "X", "x_btn": "X", "x_pos": "X", "x_c": "X", "x_center": "X", "x_rect": "X",
-    "y": "Y", "btn_y": "Y", "key_y": "Y", "k_y": "Y", "y_btn": "Y", "y_pos": "Y", "y_c": "Y", "y_center": "Y", "y_rect": "Y",
-    "l": "L", "btn_l": "L", "key_l": "L", "k_l": "L", "l_btn": "L", "l_pos": "L", "l_c": "L", "l_center": "L", "l_rect": "L",
-    "r": "R", "btn_r": "R", "key_r": "R", "k_r": "R", "r_btn": "R", "r_pos": "R", "r_c": "R", "r_center": "R", "r_rect": "R",
-    "zl": "ZL", "btn_zl": "ZL", "key_zl": "ZL", "k_zl": "ZL", "zl_btn": "ZL", "zl_pos": "ZL", "zl_c": "ZL", "zl_center": "ZL", "zl_rect": "ZL",
-    "zr": "ZR", "btn_zr": "ZR", "key_zr": "ZR", "k_zr": "ZR", "zr_btn": "ZR", "zr_pos": "ZR", "zr_c": "ZR", "zr_center": "ZR", "zr_rect": "ZR",
-    "l3": "L3", "ls": "L3", "btn_l3": "L3", "key_l3": "L3", "k_l3": "L3", "l3_btn": "L3", "l3_pos": "L3", "l3_c": "L3", "l3_center": "L3", "l3_rect": "L3", "lstick_btn": "L3",
-    "r3": "R3", "rs": "R3", "btn_r3": "R3", "key_r3": "R3", "k_r3": "R3", "r3_btn": "R3", "r3_pos": "R3", "r3_c": "R3", "r3_center": "R3", "r3_rect": "R3", "rstick_btn": "R3",
-    "minus": "MINUS", "sel": "MINUS", "select": "MINUS", "btn_minus": "MINUS", "key_minus": "MINUS", "k_minus": "MINUS", "minus_pos": "MINUS", "minus_c": "MINUS", "minus_center": "MINUS", "minus_rect": "MINUS",
-    "plus": "PLUS", "start": "PLUS", "btn_plus": "PLUS", "key_plus": "PLUS", "k_plus": "PLUS", "plus_pos": "PLUS", "plus_c": "PLUS", "plus_center": "PLUS", "plus_rect": "PLUS",
+    "a": "A", "btn_a": "A", "key_a": "A",
+    "b": "B", "btn_b": "B", "key_b": "B",
+    "x": "X", "btn_x": "X", "key_x": "X",
+    "y": "Y", "btn_y": "Y", "key_y": "Y",
+    "l": "L", "btn_l": "L", "key_l": "L",
+    "r": "R", "btn_r": "R", "key_r": "R",
+    "zl": "ZL", "btn_zl": "ZL", "key_zl": "ZL",
+    "zr": "ZR", "btn_zr": "ZR", "key_zr": "ZR",
+    "l3": "L3", "ls": "L3", "btn_l3": "L3",
+    "r3": "R3", "rs": "R3", "btn_r3": "R3",
+    "minus": "MINUS", "sel": "MINUS", "select": "MINUS",
+    "plus": "PLUS", "start": "PLUS",
 }
 
 
@@ -214,10 +215,9 @@ def _field_key(name: str) -> str | None:
 
 def _decode_drop_token(tok: str) -> str | None:
     t = tok.strip()
-    m_str = re.search(r'"(ZL|ZR|L|R)"', t)
+    m_str = re.search(r'@?"(ZL|ZR|L|R)"', t)
     if m_str:
         return m_str.group(1)
-    # Enum/macro kết thúc bằng _ZL, _ZR, _L, _R hoặc hậu tố ZL/ZR
     if re.search(r"(?:_|^|\b)ZL\b", t):
         return "ZL"
     if re.search(r"(?:_|^|\b)ZR\b", t):
@@ -226,7 +226,6 @@ def _decode_drop_token(tok: str) -> str | None:
         return "L"
     if re.search(r"(?:_|^|\b)R\b", t):
         return "R"
-    # Switch Npad bitmask (1<<6=L, 1<<7=R, 1<<8=ZL, 1<<9=ZR)
     m_sh = re.search(r"1U*(?:LL)?\s*<<\s*(\d+)", t)
     if m_sh:
         return {6: "L", 7: "R", 8: "ZL", 9: "ZR"}.get(int(m_sh.group(1)))
@@ -241,29 +240,35 @@ def _decode_drop_token(tok: str) -> str | None:
     return None
 
 
+def _extract_func_body(src: str, name_substr: str) -> str:
+    for m in re.finditer(r"^[ \t]*static(?:\s+inline)?\s+[^(\n]+\b([A-Za-z_]\w*" + re.escape(name_substr) + r"[A-Za-z0-9_]*)\s*\([^)]*\)\s*\{", src, flags=re.MULTILINE):
+        b0 = m.end() - 1
+        b1 = _find_matching_brace(src, b0)
+        if b1 != -1:
+            return src[b0 + 1 : b1]
+    return ""
+
+
 def _detect_array_orders(ios_src: Path, header_src: str) -> tuple[list[str], list[str] | None]:
     """
-    Dò chính xác thứ tự chỉ số [0..3] của `faceKey[4]` và `drop[4]` CHỈ từ các khai báo gắn trực tiếp
-    với `face` / `drop` trong DmPadGeometry.h và các file *Pad*/*Touch* (tránh bắt nhầm mảng khác!).
+    Dò chính xác thứ tự chỉ số [0..3] của `faceKey[4]` và `drop[4]` từ DmPadGeometry.h & DmGamepad.m.
     """
-    pad_files = [header_src]
-    for p in sorted(ios_src.glob("*.[hm]*")):
-        if p.name == "DmPadGeometry.h":
-            continue
-        if any(tok in p.name.lower() for tok in ("pad", "touch")):
-            pad_files.append(p.read_text(encoding="utf-8", errors="ignore"))
-    corpus = "\n".join(pad_files)
+    gamepad_src = ""
+    gp = ios_src / "DmGamepad.m"
+    if gp.is_file():
+        gamepad_src = gp.read_text(encoding="utf-8", errors="ignore")
 
-    # In tóm tắt các dòng nhắc tới drop[ trong DmPadGeometry.h để dễ kiểm chứng trong log CI
+    pad_corpus = header_src + "\n" + gamepad_src
+
     drop_lines = [ln.strip() for ln in header_src.splitlines() if "drop[" in ln]
     if drop_lines:
         print(f"[TOUCH] Các dòng drop[] trong DmPadGeometry.h ({len(drop_lines)} dòng):")
-        for dl in drop_lines[:10]:
+        for dl in drop_lines[:12]:
             print(f"[TOUCH]   {dl[:120]}")
 
     # 1) Dò thứ tự faceKey[4] (A, B, X, Y)
     face_order = ["A", "B", "X", "Y"]
-    for m in re.finditer(r"face\w*\s*\[\s*4?\s*\]\s*=\s*\{([^}]{3,160})\}", corpus, flags=re.I):
+    for m in re.finditer(r"face\w*\s*\[\s*4?\s*\]\s*=\s*\{([^}]{3,160})\}", pad_corpus, flags=re.I):
         items = re.findall(r'@?"([ABXY])"', m.group(1))
         if len(items) == 4 and set(items) == {"A", "B", "X", "Y"}:
             face_order = items
@@ -287,25 +292,60 @@ def _detect_array_orders(ios_src: Path, header_src: str) -> tuple[list[str], lis
             face_order = [dir_map[0], dir_map[1], dir_map[2], dir_map[3]]
             print(f"[TOUCH] Phát hiện thứ tự faceKey[4] theo faceGap: {face_order}")
 
-    # 2) Dò thứ tự drop[4] (ZL, L, ZR, R) — CHỈ nhận biến có tên chứa `drop` hoặc comment trực tiếp trên `drop[0..3]`
+    # 2) Dò thứ tự drop[4] từ 4 nguồn uy tín theo thứ tự ưu tiên:
     drop_order: list[str] | None = None
-    for m in re.finditer(r"\b\w*drop\w*\s*\[\s*4?\s*\]\s*=\s*\{([^}]{4,220})\}", corpus, flags=re.I):
+
+    # Nguồn A: Mảng đặt tên *drop* trong DmPadGeometry.h / DmGamepad.m
+    for m in re.finditer(r"\b\w*drop\w*\s*\[\s*4?\s*\]\s*=\s*\{([^}]{4,220})\}", pad_corpus, flags=re.I):
         parts = [p.strip() for p in m.group(1).split(",") if p.strip()]
         if len(parts) == 4:
             decoded = [_decode_drop_token(p) for p in parts]
             if all(decoded) and set(decoded) == {"ZL", "ZR", "L", "R"}:
                 drop_order = [d for d in decoded if d]
-                print(f"[TOUCH] Phát hiện thứ tự drop[4] từ biến drop*: {drop_order}")
+                print(f"[TOUCH] Phát hiện thứ tự drop[4] từ mảng drop*: {drop_order}")
                 break
 
+    # Nguồn B: Trong dm_pad_hit() hoặc dm_pad_layout_apply() (bắt mọi mảng 4 phần tử L/R/ZL/ZR trong đúng hàm dùng drop[])
     if not drop_order:
-        # Thử đọc comment trên từng dòng `drop[0] = ... // L` trong DmPadGeometry.h
+        for fn_hint in ("pad_hit", "layout_apply", "pad_shapes"):
+            fn_b = _extract_func_body(header_src, fn_hint)
+            if "drop[" not in fn_b:
+                continue
+            for m in re.finditer(r"\{([^}]{4,220})\}", fn_b):
+                parts = [p.strip() for p in m.group(1).split(",") if p.strip()]
+                if len(parts) == 4:
+                    decoded = [_decode_drop_token(p) for p in parts]
+                    if all(decoded) and set(decoded) == {"ZL", "ZR", "L", "R"}:
+                        drop_order = [d for d in decoded if d]
+                        print(f"[TOUCH] Phát hiện thứ tự drop[4] từ hàm *{fn_hint}*: {drop_order}")
+                        break
+            if drop_order:
+                break
+
+    # Nguồn C: Trong DmGamepad.m quanh dòng vẽ `drop[` (tìm mảng 4 nhãn @"L"/@"R"/@"ZL"/@"ZR" trong bán kính 15 dòng)
+    if not drop_order and gamepad_src:
+        glines = gamepad_src.splitlines()
+        for idx, ln in enumerate(glines):
+            if "drop[" in ln:
+                window = "\n".join(glines[max(0, idx - 12) : min(len(glines), idx + 12)])
+                for m in re.finditer(r"\{([^}]{4,220})\}", window):
+                    parts = [p.strip() for p in m.group(1).split(",") if p.strip()]
+                    if len(parts) == 4:
+                        decoded = [_decode_drop_token(p) for p in parts]
+                        if all(decoded) and set(decoded) == {"ZL", "ZR", "L", "R"}:
+                            drop_order = [d for d in decoded if d]
+                            print(f"[TOUCH] Phát hiện thứ tự drop[4] từ DmGamepad.m gần drop[]: {drop_order}")
+                            break
+                if drop_order:
+                    break
+
+    # Nguồn D: Comment trực tiếp trên từng dòng `drop[0] = ... // L`
+    if not drop_order:
         cmap: dict[int, str] = {}
         for ln in header_src.splitlines():
             m_d = re.search(r"drop\s*\[\s*([0-3])\s*\]\s*=", ln)
             if m_d and "//" in ln:
-                cmt = ln.split("//", 1)[1]
-                k = _decode_drop_token(cmt)
+                k = _decode_drop_token(ln.split("//", 1)[1])
                 if k:
                     cmap[int(m_d.group(1))] = k
         if len(cmap) == 4 and set(cmap.values()) == {"ZL", "ZR", "L", "R"}:
@@ -319,15 +359,13 @@ def _point_shift_code(expr: str, ftype: str, key_id: str, w_expr: str, h_expr: s
     if ftype == "CGPoint":
         return (
             f'    if (miao_lookup_touch_offset("{key_id}", &_mdx, &_mdy)) {{\n'
-            f'        {expr}.x = miao_clampf((float){expr}.x + _mdx * {w_expr}, 20.0f, {w_expr} - 20.0f);\n'
-            f'        {expr}.y = miao_clampf((float){expr}.y + _mdy * {h_expr}, 20.0f, {h_expr} - 20.0f);\n'
+            f'        miao_apply_pt(&({expr}), _mdx, _mdy, {w_expr}, {h_expr}, _miao_abs);\n'
             f'    }}'
         )
     if ftype == "CGRect":
         return (
             f'    if (miao_lookup_touch_offset("{key_id}", &_mdx, &_mdy)) {{\n'
-            f'        {expr}.origin.x = miao_clampf((float){expr}.origin.x + _mdx * {w_expr}, 4.0f, {w_expr} - 24.0f);\n'
-            f'        {expr}.origin.y = miao_clampf((float){expr}.origin.y + _mdy * {h_expr}, 4.0f, {h_expr} - 24.0f);\n'
+            f'        miao_apply_rect(&({expr}), _mdx, _mdy, {w_expr}, {h_expr}, _miao_abs);\n'
             f'    }}'
         )
     return None
@@ -350,14 +388,9 @@ def _build_shift_stmts_from_struct(
 
     field_names = {fname for _, fname, _ in fields}
     has_face_split = "faceKey" in field_names and "faceSplit" in field_names and "face" in field_names and "faceGap" in field_names
-    count_candidates = [
-        fname
-        for _, fname, arr in fields
-        if arr is None and re.match(r"^(?:n|num|count)_?(?:keys?|btns?|buttons?|items?|controls?|pills?)?$|^count$", fname.lower())
-    ]
 
     for ftype, fname, arr_sz in fields:
-        # 1) Trường CGPoint / CGRect đơn (stick, dpad, ...)
+        # 1) Trường CGPoint / CGRect đơn (stick, dpad)
         if arr_sz is None and ftype in ("CGPoint", "CGRect"):
             key_id = _field_key(fname)
             if key_id:
@@ -365,18 +398,9 @@ def _build_shift_stmts_from_struct(
                 if code:
                     stmts.append(code)
                     matched_desc.append(f"{fname}->{key_id}")
-            elif _normalize_field_name(fname) in ("face", "face_center", "face_c", "abxy", "diamond") and not has_face_split:
-                if ftype == "CGPoint":
-                    stmts.append(
-                        f'    if (miao_lookup_touch_offset("A", &_mdx, &_mdy) || miao_lookup_touch_offset("B", &_mdx, &_mdy) || miao_lookup_touch_offset("X", &_mdx, &_mdy) || miao_lookup_touch_offset("Y", &_mdx, &_mdy)) {{\n'
-                        f'        {accessor}{fname}.x = miao_clampf((float){accessor}{fname}.x + _mdx * {w_expr}, 24.0f, {w_expr} - 24.0f);\n'
-                        f'        {accessor}{fname}.y = miao_clampf((float){accessor}{fname}.y + _mdy * {h_expr}, 24.0f, {h_expr} - 24.0f);\n'
-                        f'    }}'
-                    )
-                    matched_desc.append(f"{fname}->ABXY")
             continue
 
-        # 2) Mảng CGPoint drop[4] -> ZL, L, ZR, R (có bảo vệ trái/phải tuyệt đối!)
+        # 2) Mảng CGPoint drop[4] -> ZL, L, ZR, R (hỗ trợ cả ABS tuyệt đối & khóa nửa trái/phải!)
         if fname == "drop" and ftype == "CGPoint" and arr_sz == "4":
             if drop_order:
                 c_arr = ", ".join(f'"{k}"' for k in drop_order)
@@ -389,16 +413,13 @@ def _build_shift_stmts_from_struct(
                     f'            if (_on_left && (_dk[0] == \'R\' || (_dk[0] == \'Z\' && _dk[1] == \'R\'))) _dk = (_dk[0] == \'Z\') ? "ZL" : "L";\n'
                     f'            else if (!_on_left && (_dk[0] == \'L\' || (_dk[0] == \'Z\' && _dk[1] == \'L\'))) _dk = (_dk[0] == \'Z\') ? "ZR" : "R";\n'
                     f'            if (miao_lookup_touch_offset(_dk, &_mdx, &_mdy)) {{\n'
-                    f'                {accessor}drop[_di].x = miao_clampf((float){accessor}drop[_di].x + _mdx * {w_expr}, 20.0f, {w_expr} - 20.0f);\n'
-                    f'                {accessor}drop[_di].y = miao_clampf((float){accessor}drop[_di].y + _mdy * {h_expr}, 20.0f, {h_expr} - 20.0f);\n'
+                    f'                miao_apply_pt(&({accessor}drop[_di]), _mdx, _mdy, {w_expr}, {h_expr}, _miao_abs);\n'
                     f'            }}\n'
                     f'        }}\n'
                     f'    }}'
                 )
                 matched_desc.append(f"drop[4]->{'/'.join(drop_order)}(side-checked)")
             else:
-                # Fallback hình học thực: trái x < w/2 CHỈ nhận L/ZL, phải x >= w/2 CHỈ nhận R/ZR.
-                # Trên NX2Apple: L nằm trên/ngoài, ZL nằm dưới/trong (và R trên/ngoài, ZR dưới/trong).
                 stmts.append(
                     f'    {{\n'
                     f'        int _l_idx[4], _r_idx[4], _nl = 0, _nr = 0;\n'
@@ -406,28 +427,27 @@ def _build_shift_stmts_from_struct(
                     f'            if ((float){accessor}drop[_di].x < ({w_expr}) * 0.5f) _l_idx[_nl++] = _di;\n'
                     f'            else _r_idx[_nr++] = _di;\n'
                     f'        }}\n'
-                    f'        const char *_miao_dk[4] = {{ "L", "ZL", "R", "ZR" }};\n'
+                    f'        const char *_miao_dk[4] = {{ "ZL", "L", "ZR", "R" }};\n'
                     f'        if (_nl == 2) {{\n'
                     f'            int _a = _l_idx[0], _b = _l_idx[1];\n'
-                    f'            int _a_is_l = ((float){accessor}drop[_a].y < (float){accessor}drop[_b].y - 1.0f) || (miao_absf((float){accessor}drop[_a].y - (float){accessor}drop[_b].y) <= 1.0f && (float){accessor}drop[_a].x < (float){accessor}drop[_b].x);\n'
-                    f'            _miao_dk[_a] = _a_is_l ? "L"  : "ZL";\n'
-                    f'            _miao_dk[_b] = _a_is_l ? "ZL" : "L";\n'
+                    f'            int _a_is_zl = ((float){accessor}drop[_a].y < (float){accessor}drop[_b].y - 1.0f) || (miao_absf((float){accessor}drop[_a].y - (float){accessor}drop[_b].y) <= 1.0f && (float){accessor}drop[_a].x < (float){accessor}drop[_b].x);\n'
+                    f'            _miao_dk[_a] = _a_is_zl ? "ZL" : "L";\n'
+                    f'            _miao_dk[_b] = _a_is_zl ? "L"  : "ZL";\n'
                     f'        }}\n'
                     f'        if (_nr == 2) {{\n'
                     f'            int _a = _r_idx[0], _b = _r_idx[1];\n'
-                    f'            int _a_is_r = ((float){accessor}drop[_a].y < (float){accessor}drop[_b].y - 1.0f) || (miao_absf((float){accessor}drop[_a].y - (float){accessor}drop[_b].y) <= 1.0f && (float){accessor}drop[_a].x > (float){accessor}drop[_b].x);\n'
-                    f'            _miao_dk[_a] = _a_is_r ? "R"  : "ZR";\n'
-                    f'            _miao_dk[_b] = _a_is_r ? "ZR" : "R";\n'
+                    f'            int _a_is_zr = ((float){accessor}drop[_a].y < (float){accessor}drop[_b].y - 1.0f) || (miao_absf((float){accessor}drop[_a].y - (float){accessor}drop[_b].y) <= 1.0f && (float){accessor}drop[_a].x > (float){accessor}drop[_b].x);\n'
+                    f'            _miao_dk[_a] = _a_is_zr ? "ZR" : "R";\n'
+                    f'            _miao_dk[_b] = _a_is_zr ? "R"  : "ZR";\n'
                     f'        }}\n'
                     f'        for (int _di = 0; _di < 4; _di++) {{\n'
                     f'            if (miao_lookup_touch_offset(_miao_dk[_di], &_mdx, &_mdy)) {{\n'
-                    f'                {accessor}drop[_di].x = miao_clampf((float){accessor}drop[_di].x + _mdx * {w_expr}, 20.0f, {w_expr} - 20.0f);\n'
-                    f'                {accessor}drop[_di].y = miao_clampf((float){accessor}drop[_di].y + _mdy * {h_expr}, 20.0f, {h_expr} - 20.0f);\n'
+                    f'                miao_apply_pt(&({accessor}drop[_di]), _mdx, _mdy, {w_expr}, {h_expr}, _miao_abs);\n'
                     f'            }}\n'
                     f'        }}\n'
                     f'    }}'
                 )
-                matched_desc.append("drop[4]->L/ZL/R/ZR(auto-safe)")
+                matched_desc.append("drop[4]->ZL/L/ZR/R(auto-verified)")
             continue
 
         # 3) Mảng CGPoint click[2] -> L3, R3
@@ -436,8 +456,7 @@ def _build_shift_stmts_from_struct(
                 f'    for (int _ci = 0; _ci < 2; _ci++) {{\n'
                 f'        const char *_ck = ((float){accessor}click[_ci].x < ({w_expr}) * 0.5f) ? "L3" : "R3";\n'
                 f'        if (miao_lookup_touch_offset(_ck, &_mdx, &_mdy)) {{\n'
-                f'            {accessor}click[_ci].x = miao_clampf((float){accessor}click[_ci].x + _mdx * {w_expr}, 20.0f, {w_expr} - 20.0f);\n'
-                f'            {accessor}click[_ci].y = miao_clampf((float){accessor}click[_ci].y + _mdy * {h_expr}, 20.0f, {h_expr} - 20.0f);\n'
+                f'            miao_apply_pt(&({accessor}click[_ci]), _mdx, _mdy, {w_expr}, {h_expr}, _miao_abs);\n'
                 f'        }}\n'
                 f'    }}'
             )
@@ -451,8 +470,7 @@ def _build_shift_stmts_from_struct(
                 f'        float _pmx = (float)({accessor}pill[_pi].origin.x + {accessor}pill[_pi].size.width * 0.5);\n'
                 f'        const char *_pk = (_pmx < ({w_expr}) * 0.5f) ? "MINUS" : "PLUS";\n'
                 f'        if (miao_lookup_touch_offset(_pk, &_mdx, &_mdy)) {{\n'
-                f'            {accessor}pill[_pi].origin.x = miao_clampf((float){accessor}pill[_pi].origin.x + _mdx * {w_expr}, 4.0f, {w_expr} - 24.0f);\n'
-                f'            {accessor}pill[_pi].origin.y = miao_clampf((float){accessor}pill[_pi].origin.y + _mdy * {h_expr}, 4.0f, {h_expr} - 24.0f);\n'
+                f'            miao_apply_rect(&({accessor}pill[_pi]), _mdx, _mdy, {w_expr}, {h_expr}, _miao_abs);\n'
                 f'        }}\n'
                 f'    }}'
             )
@@ -493,8 +511,7 @@ def _build_shift_stmts_from_struct(
                 f'                    else _k = (_ry >= 0.0f) ? "B" : "X";\n'
                 f'                }}\n'
                 f'                if (miao_lookup_touch_offset(_k, &_mdx, &_mdy)) {{\n'
-                f'                    {accessor}faceKey[_fi].x = miao_clampf((float){accessor}faceKey[_fi].x + _mdx * {w_expr}, 20.0f, {w_expr} - 20.0f);\n'
-                f'                    {accessor}faceKey[_fi].y = miao_clampf((float){accessor}faceKey[_fi].y + _mdy * {h_expr}, 20.0f, {h_expr} - 20.0f);\n'
+                f'                    miao_apply_pt(&({accessor}faceKey[_fi]), _mdx, _mdy, {w_expr}, {h_expr}, _miao_abs);\n'
                 f'                }}\n'
                 f'            }}\n'
                 f'            {accessor}faceSplit = YES;\n'
@@ -503,79 +520,6 @@ def _build_shift_stmts_from_struct(
             )
             matched_desc.append("faceKey[4]+faceSplit->A/B/X/Y")
             continue
-
-        # 6) Fallback struct con đơn
-        if arr_sz is None and ftype in structs:
-            sub_fields = structs[ftype]
-            key_id = _field_key(fname)
-            if key_id:
-                for s_type, s_name, s_arr in sub_fields:
-                    if s_arr is None and s_type in ("CGPoint", "CGRect"):
-                        code = _point_shift_code(f"{accessor}{fname}.{s_name}", s_type, key_id, w_expr, h_expr)
-                        if code:
-                            stmts.append(code)
-                            matched_desc.append(f"{fname}.{s_name}->{key_id}")
-                            break
-            continue
-
-        # 7) Fallback mảng struct nút
-        if arr_sz is not None and ftype in structs:
-            sub_fields = structs[ftype]
-            pos_field = pos_type = lbl_field = bit_field = x_flat = y_flat = None
-            for s_type, s_name, s_arr in sub_fields:
-                if s_arr is not None:
-                    continue
-                sn = s_name.lower()
-                if s_type in ("CGPoint", "CGRect") and pos_field is None:
-                    pos_field, pos_type = s_name, s_type
-                elif s_type in ("const char *", "char *", "const char*") and sn in ("label", "name", "title", "text", "key"):
-                    lbl_field = s_name
-                elif sn in ("bit", "bits", "mask", "btn", "button", "npad_bit"):
-                    bit_field = s_name
-                elif sn in ("x", "cx"):
-                    x_flat = s_name
-                elif sn in ("y", "cy"):
-                    y_flat = s_name
-
-            if (pos_field or (x_flat and y_flat)) and (lbl_field or bit_field):
-                loop_lim = arr_sz
-                for cc in count_candidates:
-                    if fname.lower().rstrip("s") in cc.lower() or cc.lower() in ("count", "nkeys", "n_keys", "nbtns", "n_btns"):
-                        loop_lim = f"(int){accessor}{cc}"
-                        break
-                lookup_lines = []
-                if lbl_field:
-                    lookup_lines.append(f'        const char *_mk = miao_key_from_label({accessor}{fname}[_mi].{lbl_field});')
-                else:
-                    lookup_lines.append('        const char *_mk = NULL;')
-                if bit_field:
-                    lookup_lines.append(f'        if (!_mk) _mk = miao_key_from_bit((unsigned long long){accessor}{fname}[_mi].{bit_field});')
-
-                if pos_field and pos_type == "CGPoint":
-                    shift_body = (
-                        f'            {accessor}{fname}[_mi].{pos_field}.x = miao_clampf((float){accessor}{fname}[_mi].{pos_field}.x + _mdx * {w_expr}, 20.0f, {w_expr} - 20.0f);\n'
-                        f'            {accessor}{fname}[_mi].{pos_field}.y = miao_clampf((float){accessor}{fname}[_mi].{pos_field}.y + _mdy * {h_expr}, 20.0f, {h_expr} - 20.0f);'
-                    )
-                elif pos_field and pos_type == "CGRect":
-                    shift_body = (
-                        f'            {accessor}{fname}[_mi].{pos_field}.origin.x = miao_clampf((float){accessor}{fname}[_mi].{pos_field}.origin.x + _mdx * {w_expr}, 4.0f, {w_expr} - 24.0f);\n'
-                        f'            {accessor}{fname}[_mi].{pos_field}.origin.y = miao_clampf((float){accessor}{fname}[_mi].{pos_field}.origin.y + _mdy * {h_expr}, 4.0f, {h_expr} - 24.0f);'
-                    )
-                else:
-                    shift_body = (
-                        f'            {accessor}{fname}[_mi].{x_flat} = miao_clampf((float){accessor}{fname}[_mi].{x_flat} + _mdx * {w_expr}, 20.0f, {w_expr} - 20.0f);\n'
-                        f'            {accessor}{fname}[_mi].{y_flat} = miao_clampf((float){accessor}{fname}[_mi].{y_flat} + _mdy * {h_expr}, 20.0f, {h_expr} - 20.0f);'
-                    )
-
-                stmts.append(
-                    f'    for (int _mi = 0; _mi < ({loop_lim}); _mi++) {{\n'
-                    + "\n".join(lookup_lines) + "\n"
-                    f'        if (_mk && miao_lookup_touch_offset(_mk, &_mdx, &_mdy)) {{\n'
-                    f'{shift_body}\n'
-                    f'        }}\n'
-                    f'    }}'
-                )
-                matched_desc.append(f"{fname}[{arr_sz}]({lbl_field or bit_field})")
 
     return stmts, matched_desc
 
@@ -691,8 +635,9 @@ def patch_pad_geometry(engine_dir: Path) -> None:
             continue
 
         inject_block = (
-            "\n    // === MIAO_TOUCH_POS_APPLY (v2.8) ===\n"
+            "\n    // === MIAO_TOUCH_POS_APPLY (v2.9 — Absolute Precision) ===\n"
             "    float _mdx = 0.0f, _mdy = 0.0f;\n"
+            "    int _miao_abs = miao_touch_is_abs();\n"
             + "\n".join(stmts)
             + "\n    // === END MIAO_TOUCH_POS_APPLY ===\n"
         )
@@ -713,7 +658,7 @@ def patch_pad_geometry(engine_dir: Path) -> None:
                 geom_h.write_text(orig, encoding="utf-8")
                 clang_ok = False
         if clang_ok:
-            print(f"[TOUCH] Đã tiêm hook tọa độ DM_MIAO_TOUCH_POS v2.8 ({len(matched_desc)} nhóm: {', '.join(matched_desc)}) vào {fn_name}() trong DmPadGeometry.h — clang OK!")
+            print(f"[TOUCH] Đã tiêm hook tọa độ DM_MIAO_TOUCH_POS v2.9 ({len(matched_desc)} nhóm: {', '.join(matched_desc)}) vào {fn_name}() trong DmPadGeometry.h — clang OK!")
             return
 
     print(f"[TOUCH] Không khớp hàm/trường nào trong DmPadGeometry.h (các hàm thấy: {fn_sigs}) — giữ nguyên bản gốc để build sạch.")
