@@ -476,12 +476,7 @@ workflows:
           OUT_DIR="$CM_BUILD_DIR/final_out"
           [ -f "$OUT_DIR/EaSportsFc27.ipa" ] || { echo "ERROR: Missing EaSportsFc27.ipa in $OUT_DIR"; exit 1; }
 
-          SERVER=$(python3 -c 'import requests
-try:
-    s = requests.get("https://api.gofile.io/servers", timeout=30).json().get("data", {}).get("servers", [])
-    print(s[0]["name"] if s else "")
-except Exception:
-    print("")' || true)
+          SERVER=$(python3 -c 'import requests; s=(requests.get("https://api.gofile.io/servers",timeout=30).json().get("data",{}).get("servers",[])); print(s[0]["name"] if s else "")' 2>/dev/null || true)
           if [ -z "$SERVER" ]; then
             echo "WARNING: Gofile từ chối IP Codemagic — bỏ qua upload Gofile. Hãy tải trực tiếp EaSportsFc27.ipa trong mục Artifacts!"
             exit 0
