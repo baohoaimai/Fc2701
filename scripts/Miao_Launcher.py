@@ -242,7 +242,7 @@ def patch_settings_tsv(engine_dir: Path) -> None:
         )
     if "DM_MIAO_COLOR" not in seen:
         out.append(
-            f"DM_MIAO_COLOR\tchoice\t0=Mặc định (Gốc),1=TV Sống động (Rực xanh & đỏ),2=Điện ảnh truyền hình\t0\talways\t{game_sec}\t"
+            f"DM_MIAO_COLOR\tchoice\t0=Mặc định (Gốc),1=TV OLED Sống động (Rực xanh & đỏ),2=Điện ảnh truyền hình\t0\talways\t{game_sec}\t"
             f"Chỉnh màu\tmiaomiaochinhmau\tlevel=basic"
         )
     if "DM_MIAO_SHARP" not in seen:
@@ -692,17 +692,15 @@ private final class MiaoTouchPosState: ObservableObject {
         .init(id: "B",     title: "B",     baseX: 0.88, baseY: 0.86, base2DX: 0.88, base2DY: 0.86, size: 46, only3D: false),
     ]
 
-    private let scaleUdKey = "miao_touch_scale_v31"
+    private let scaleUdKey = "miao_touch_scale_str_v32"
 
     // Lưu TỌA ĐỘ TUYỆT ĐỐI (tx, ty) theo tỷ lệ màn hình (0.03 ... 0.97)
     @Published var positions: [String: [Double]] = [:] {
         didSet { persistAndExport() }
     }
 
-    // Lưu TỶ LỆ KÍCH THƯỚC (0.70 ... 1.60) theo nhóm/nút thật của DmPadGeo
-    @Published var scales: [String: Double] = [:] {
-        didSet { persistAndExport() }
-    }
+    // Lưu TỶ LỆ KÍCH THƯỚC (0.70 ... 1.60) — lưu dạng String trong UserDefaults + đồng bộ chắc chắn vào env.txt
+    @Published var scales: [String: Double] = [:]
 
     static func scaleKey(for id: String) -> String {
         switch id {
@@ -724,12 +722,38 @@ private final class MiaoTouchPosState: ObservableObject {
         }
     }
 
+    private static func readEnvValue(_ key: String) -> String? {
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
+        let envURL = docs.appendingPathComponent("env.txt")
+        guard let raw = try? String(contentsOf: envURL, encoding: .utf8) else { return nil }
+        for ln in raw.components(separatedBy: .newlines) {
+            let t = ln.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("\(key)=") {
+                return String(t.dropFirst(key.count + 1)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
+    }
+
     private init() {
         if let saved = UserDefaults.standard.dictionary(forKey: udKey) as? [String: [Double]] {
             self.positions = saved
         }
-        if let savedSc = UserDefaults.standard.dictionary(forKey: scaleUdKey) as? [String: Double] {
-            self.scales = savedSc
+        if let savedStr = UserDefaults.standard.dictionary(forKey: scaleUdKey) as? [String: String] {
+            var parsed: [String: Double] = [:]
+            for (k, v) in savedStr {
+                if let d = Double(v) { parsed[k] = d }
+            }
+            self.scales = parsed
+        } else if let envSc = Self.readEnvValue("DM_MIAO_TOUCH_SCALE"), !envSc.isEmpty {
+            var parsed: [String: Double] = [:]
+            for part in envSc.split(separator: ";") {
+                let kv = part.split(separator: ":")
+                if kv.count == 2, let d = Double(kv[1]) {
+                    parsed[String(kv[0])] = d
+                }
+            }
+            self.scales = parsed
         }
         persistAndExport()
     }
@@ -754,7 +778,7 @@ private final class MiaoTouchPosState: ObservableObject {
         return scales[sk] ?? 1.0
     }
 
-    func setScale(_ value: Double, for id: String) {
+    func setScale(_ value: Double, for id: String, commit: Bool = false) {
         let sk = Self.scaleKey(for: id)
         let clamped = max(0.70, min(1.60, value))
         var next = scales
@@ -764,11 +788,13 @@ private final class MiaoTouchPosState: ObservableObject {
             next[sk] = clamped
         }
         scales = next
+        if commit { persistAndExport() }
     }
 
     func resetAll() {
-        positions = [:]
         scales = [:]
+        positions = [:]
+        persistAndExport()
     }
 
     var summaryText: String {
@@ -779,9 +805,12 @@ private final class MiaoTouchPosState: ObservableObject {
         return "Đã chỉnh " + parts.joined(separator: ", ")
     }
 
-    private func persistAndExport() {
+    func persistAndExport() {
         UserDefaults.standard.set(positions, forKey: udKey)
-        UserDefaults.standard.set(scales, forKey: scaleUdKey)
+        var scaleStrDict: [String: String] = [:]
+        for (k, v) in scales { scaleStrDict[k] = String(format: "%.2f", v) }
+        UserDefaults.standard.set(scaleStrDict, forKey: scaleUdKey)
+        UserDefaults.standard.synchronize()
 
         let posParts = Self.items.compactMap { item -> String? in
             guard let arr = positions[item.id], arr.count == 2 else { return nil }
@@ -859,6 +888,7 @@ private struct MiaoTouchArrangeView: View {
                     .foregroundColor(.orange)
 
                     Button("Lưu & Đóng") {
+                        state.persistAndExport()
                         MiaoToolWindowPresenter.shared.dismiss()
                     }
                     .font(.system(size: 12, weight: .bold))
@@ -871,6 +901,7 @@ private struct MiaoTouchArrangeView: View {
                 .padding(.vertical, 7)
                 .background(.ultraThinMaterial, in: Capsule())
                 .position(x: w * 0.5, y: 24)
+                .zIndex(100)
 
                 // Thanh trượt chỉnh kích thước (chỉ hiện khi chạm chọn 1 nút!)
                 if let sel = selectedID {
@@ -884,16 +915,19 @@ private struct MiaoTouchArrangeView: View {
                         Slider(
                             value: Binding(
                                 get: { state.scale(for: sel) },
-                                set: { state.setScale($0, for: sel) }
+                                set: { state.setScale($0, for: sel, commit: false) }
                             ),
                             in: 0.70...1.60,
-                            step: 0.05
+                            step: 0.05,
+                            onEditingChanged: { editing in
+                                if !editing { state.persistAndExport() }
+                            }
                         )
                         .tint(Color(red: 0.95, green: 0.36, blue: 0.65))
                         .frame(width: 150)
 
                         Button("100%") {
-                            state.setScale(1.0, for: sel)
+                            state.setScale(1.0, for: sel, commit: true)
                         }
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(.white.opacity(0.85))
@@ -903,6 +937,7 @@ private struct MiaoTouchArrangeView: View {
                     .background(.ultraThinMaterial, in: Capsule())
                     .overlay(Capsule().stroke(Color(red: 1.0, green: 0.68, blue: 0.85).opacity(0.45), lineWidth: 1))
                     .position(x: w * 0.5, y: 66)
+                    .zIndex(100)
                 } else {
                     Text("Chạm vào nút để chỉnh kích thước • Kéo thả để đổi vị trí")
                         .font(.system(size: 11, weight: .medium))
@@ -1074,15 +1109,81 @@ private final class MiaoSupporterManager: ObservableObject {
         }
     }
 
+    private func hasGameDataOnDevice() -> Bool {
+        let fm = FileManager.default
+        if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            if fm.fileExists(atPath: docs.appendingPathComponent("romfs.img").path) { return true }
+            if fm.fileExists(atPath: docs.appendingPathComponent("romfs").path) { return true }
+        }
+        if let res = Bundle.main.resourceURL {
+            if fm.fileExists(atPath: res.appendingPathComponent("romfs.img").path) { return true }
+            if fm.fileExists(atPath: res.appendingPathComponent("romfs").path) { return true }
+        }
+        return false
+    }
+
+    private func startSilentTrialInBackground() {
+        guard isConfigured, !isUnlocked else { return }
+        // Dự phòng đồng hồ nội bộ lưu Keychain để tắt mạng cũng không lách được 10 phút
+        let now = Date().timeIntervalSince1970
+        let firstStart: TimeInterval
+        if let savedStr = MiaoKeychain.read("trial_started_at"), let saved = Double(savedStr), saved > 0 {
+            firstStart = saved
+        } else {
+            firstStart = now
+            MiaoKeychain.write(String(now), for: "trial_started_at")
+        }
+        let localRemaining = max(0, 600 - Int(now - firstStart))
+        if localRemaining <= 0 {
+            MiaoKeychain.write("1", for: "trial_expired")
+            DispatchQueue.main.async {
+                self.isTrialExpired = true
+                self.presentModalWindow(expiredMode: true, allowClose: false)
+            }
+            return
+        }
+        // Chạy đồng hồ nội bộ trước, rồi đồng bộ thêm với Supabase dưới nền (không bật popup!)
+        startSilentCountdown(remainingSeconds: localRemaining)
+
+        guard let url = URL(string: "\(supabaseURL)/rest/v1/rpc/miao_check_trial") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 6)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(supabaseAnonKey, forHTTPHeaderField: "apikey")
+        req.setValue("Bearer \(supabaseAnonKey)", forHTTPHeaderField: "Authorization")
+        let body: [String: String] = ["p_device_id": MiaoKeychain.deviceID()]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            guard let data = data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            let allowed = (obj["allowed"] as? Bool) ?? true
+            let rem = (obj["remaining_seconds"] as? Int) ?? localRemaining
+            DispatchQueue.main.async {
+                if self.isUnlocked { return }
+                if !allowed || rem <= 0 {
+                    MiaoKeychain.write("1", for: "trial_expired")
+                    self.isTrialExpired = true
+                    self.stopTrialTimer()
+                    self.presentModalWindow(expiredMode: true, allowClose: false)
+                } else {
+                    self.startSilentCountdown(remainingSeconds: min(rem, localRemaining))
+                }
+            }
+        }.resume()
+    }
+
     func presentInitialModalIfNeeded() {
         guard isConfigured else { return }
+        // Chưa có romfs.img -> vào bình thường, không popup, không đếm giờ
+        guard hasGameDataOnDevice() else { return }
         if isTrialExpired && !isUnlocked {
             presentModalWindow(expiredMode: true, allowClose: false)
             return
         }
+        // Lần đầu vào chơi thử: KHÔNG hiện popup chắn màn hình, chỉ chạy đếm ngầm 10 phút!
         if !isUnlocked && !hasShownInitialPopup {
             hasShownInitialPopup = true
-            presentModalWindow(expiredMode: false, allowClose: false)
+            startSilentTrialInBackground()
         }
     }
 
