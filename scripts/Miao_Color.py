@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """
-miao_color.py (v3.2 — TV OLED Sống động Toàn diện + AMD CAS 5-tap)
+miao_color.py (v3.3 — Zero-Crash Present Binding + TV OLED Sống động + AMD CAS 5-tap)
 Tiêm trực tiếp vào `present.metal` (hàm `fs`) của LNPANDY/NX2Apple:
   - DM_MIAO_COLOR:
       0 = Mặc định (Gốc)
-      1 = TV OLED Sống động (Rực xanh sân cỏ & đỏ áo đấu, Smart Vibrance bảo vệ da mặt,
-          Filmic S-Curve chống cháy áo trắng & sâu vùng tối)
+      1 = TV OLED Sống động (Rực xanh sân cỏ & đỏ áo đấu, Smart Vibrance bảo vệ da mặt, Filmic S-Curve)
       2 = Điện ảnh Truyền hình (Ấm áp, tương phản sâu kiểu Broadcast)
   - DM_MIAO_SHARP:
       0 = Tắt
       1 = Nhẹ (AMD CAS 5-tap strength 0.40)
       2 = Sắc nét (AMD CAS+ 5-tap strength 0.72)
 
-Khắc phục triệt để lỗi v3.0 bỏ qua `present.metal:fs`:
-  - Khớp trực tiếp file `present.metal` (ưu tiên hàm `fs`, hỗ trợ cả `float4` và `half4`).
-  - Gắn truyền `MTLFunctionConstantValues` (index 298 = sharp, 299 = color) tại lệnh nạp `@"fs"` trong `.m`.
-  - Kiểm tra cú pháp bằng `xcrun metal` / `clang` lúc build; tự rollback nếu lỗi.
+Fix triệt để lỗi crash `validateWithDevice: Use newFunctionWithName:constantValues:...` ở v3.2:
+  - Quét toàn bộ thư mục `dm/` (bao gồm `dm/host`, `dm/gfx`, `dm/front`, `dm/ios`) tìm đúng file chứa
+    `present_pipeline` / `dev_rps` / `present.metal` (bất kể gọi `@"fs"` hay biến `fragName`).
+  - Gắn `constantValues:miao_present_fc_values() error:nil` vào MỌI lời gọi `newFunctionWithName:` trong file đó.
+  - Khóa an toàn tuyệt đối: CHỈ tiêm `present.metal` khi chắc chắn đã gắn được `miao_present_fc_values()`
+    vào `present_pipeline`/`dev_rps`; nếu không tìm thấy chỗ nạp sẽ tự rollback để 0% bao giờ crash Metal!
 """
 
 import argparse
@@ -26,7 +27,7 @@ from pathlib import Path
 
 
 MSL_COLOR_AND_CAS_HELPER = r"""
-// === MIAO TV OLED VIVID COLOR (miaomiaochinhmau v3.2) + AMD CAS 5-TAP ===
+// === MIAO TV OLED VIVID COLOR (miaomiaochinhmau v3.3) + AMD CAS 5-TAP ===
 constant uint miao_sharp_mode [[function_constant(298)]];
 constant uint miao_color_mode [[function_constant(299)]];
 
@@ -76,7 +77,6 @@ static inline float4 miao_apply_color_filter(float4 c, uint mode) {
         float green_dom = clamp((rgb.g - max(rgb.r, rgb.b)) * 2.4f, 0.0f, 1.0f);
         float red_dom   = clamp((rgb.r - max(rgb.g, rgb.b)) * 2.6f, 0.0f, 1.0f);
         float blue_dom  = clamp((rgb.b - max(rgb.r, rgb.g)) * 2.0f, 0.0f, 1.0f);
-        // Bao ve tone da nguoi (khi r > g > b va do chenh r-g nho)
         float skin_guard = 1.0f - clamp((rgb.g - rgb.b) * 3.0f, 0.0f, 0.65f);
 
         rgb.g *= (1.0f + 0.14f * green_dom);
@@ -115,20 +115,50 @@ static MTLFunctionConstantValues *miao_present_fc_values(void) {
 """
 
 
-def _bind_fc_in_objc_files(engine_dir: Path, fn_name: str) -> int:
-    """Truyền MTLFunctionConstantValues (298=sharp, 299=color) vào các lệnh nạp hàm present fragment trong .m."""
-    pat = re.compile(
+def _bind_fc_in_all_present_objc(engine_dir: Path, fn_name: str) -> int:
+    """
+    Quét TOÀN BỘ file .m/.mm dưới dm/ để gắn `constantValues:miao_present_fc_values() error:nil`
+    cho:
+      1) Mọi lời gọi `[lib newFunctionWithName:@"fs"]` (theo đúng tên hàm trong present.metal)
+      2) Mọi lời gọi `[lib newFunctionWithName:<bất kỳ>]` trong các file chứa `present_pipeline` / `dev_rps` / `present.metal` / `fs_hdr_itm`
+    """
+    dm_dir = engine_dir / "dm"
+    if not dm_dir.is_dir():
+        return 0
+
+    pat_lit = re.compile(
         r"(\[[^\]]+\s+newFunctionWithName:\s*@\"" + re.escape(fn_name) + r"\"\s*)\]"
     )
-    bound_count = 0
-    for root in (engine_dir / "dm/gfx", engine_dir / "dm/ios/Sources"):
-        if not root.is_dir():
-            continue
-        for mfile in sorted(root.rglob("*.m")):
-            src = mfile.read_text(encoding="utf-8", errors="ignore")
-            if "miao_present_fc_values" in src or not pat.search(src):
+    pat_any = re.compile(
+        r"(\[[^\]]+\s+newFunctionWithName:\s*(?![^\]]*constantValues:)[^\]]+?)\s*\]"
+    )
+
+    bound_files = 0
+    for ext in ("*.m", "*.mm"):
+        for mfile in sorted(dm_dir.rglob(ext)):
+            if "gen" in mfile.parts:
                 continue
-            updated = pat.sub(r"\1constantValues:miao_present_fc_values() error:nil]", src)
+            src = mfile.read_text(encoding="utf-8", errors="ignore")
+            if "miao_present_fc_values" in src:
+                bound_files += 1
+                continue
+
+            is_present_file = any(
+                tok in src
+                for tok in ("present_pipeline", "dev_rps", "present.metal", "present.metallib", "fs_hdr_itm", "fs_pq_linear")
+            )
+            has_lit = bool(pat_lit.search(src))
+            if not is_present_file and not has_lit:
+                continue
+
+            if is_present_file:
+                updated, n_sub = pat_any.subn(r"\1 constantValues:miao_present_fc_values() error:nil]", src)
+            else:
+                updated, n_sub = pat_lit.subn(r"\1constantValues:miao_present_fc_values() error:nil]", src)
+
+            if n_sub == 0:
+                continue
+
             m_imp = None
             for m in re.finditer(r"^[ \t]*#(?:import|include)[ \t]+[^\n]+\n", updated[:8000], flags=re.MULTILINE):
                 m_imp = m
@@ -137,15 +167,16 @@ def _bind_fc_in_objc_files(engine_dir: Path, fn_name: str) -> int:
             else:
                 updated = OBJC_FC_HELPER + "\n" + updated
             mfile.write_text(updated, encoding="utf-8")
-            bound_count += 1
-            print(f"[COLOR] Đã gắn truyền DM_MIAO_COLOR & DM_MIAO_SHARP vào {mfile.relative_to(engine_dir)} (@\"{fn_name}\")!")
-    return bound_count
+            bound_files += 1
+            print(f"[COLOR] Đã gắn truyền constantValues ({n_sub} vị trí) vào {mfile.relative_to(engine_dir)}!")
+
+    return bound_files
 
 
 def _patch_metal_file(f: Path, engine_dir: Path, fn_pattern: str) -> tuple[bool, str]:
     src = f.read_text(encoding="utf-8", errors="ignore")
     if "miao_apply_color_filter" in src:
-        print(f"[COLOR] {f.name} đã có bộ lọc màu TV OLED Sống động + CAS v3.2.")
+        print(f"[COLOR] {f.name} đã có bộ lọc màu TV OLED Sống động + CAS v3.3.")
         return True, "fs"
 
     m_hdr = re.search(
@@ -178,7 +209,6 @@ def _patch_metal_file(f: Path, engine_dir: Path, fn_pattern: str) -> tuple[bool,
         return False, fn_name
 
     body_start = p_end + 1 + m_brace.end()
-    # Tìm dấu } đóng thân hàm
     b_depth = 1
     b_end = -1
     for idx in range(body_start, min(len(src), body_start + 4000)):
@@ -224,6 +254,12 @@ def _patch_metal_file(f: Path, engine_dir: Path, fn_pattern: str) -> tuple[bool,
     if fn_ret_type == "half4":
         filtered = f"half4({filtered})"
 
+    # Bước 1: Gắn constantValues vào tất cả caller trong .m TRƯỚC — nếu = 0 thì KHÔNG tiêm function_constant vào .metal!
+    bound = _bind_fc_in_all_present_objc(engine_dir, fn_name)
+    if bound == 0:
+        print(f"[COLOR] CẢNH BÁO: Không tìm thấy caller newFunctionWithName cho {f.name}:{fn_name} — giữ nguyên gốc để tránh crash Metal!")
+        return False, fn_name
+
     abs_ret_start = body_start + last_ret.start()
     abs_ret_end = body_start + last_ret.end()
     updated = (
@@ -236,7 +272,6 @@ def _patch_metal_file(f: Path, engine_dir: Path, fn_pattern: str) -> tuple[bool,
     )
     f.write_text(updated, encoding="utf-8")
 
-    # Kiểm tra biên dịch Metal ngay trên macOS Codemagic
     if f.suffix == ".metal" and shutil.which("xcrun"):
         res = subprocess.run(
             ["xcrun", "--sdk", "iphoneos", "metal", "-fsyntax-only", str(f)],
@@ -248,20 +283,17 @@ def _patch_metal_file(f: Path, engine_dir: Path, fn_pattern: str) -> tuple[bool,
             f.write_text(src, encoding="utf-8")
             return False, fn_name
 
-    print(f"[COLOR] Đã tiêm {mode_note} (miaomiaochinhmau v3.2) vào {f.relative_to(engine_dir)} ({fn_name}) — metal OK!")
-    _bind_fc_in_objc_files(engine_dir, fn_name)
+    print(f"[COLOR] Đã tiêm {mode_note} (miaomiaochinhmau v3.3) vào {f.relative_to(engine_dir)} ({fn_name}) — metal OK!")
     return True, fn_name
 
 
 def patch_color_shader(engine_dir: Path) -> None:
-    # Ưu tiên tuyệt đối: đúng file `present.metal` với hàm `fs` (đã xác nhận từ log Bước 4 NX2Apple!)
     present_files = sorted(p for p in (engine_dir / "dm").rglob("present.metal") if "gen" not in p.parts)
     for pf in present_files:
         ok, _ = _patch_metal_file(pf, engine_dir, r"fs|present\w*")
         if ok:
             return
 
-    # Fallback: tìm mọi file .metal có hàm present/blit
     for mf in sorted(p for p in (engine_dir / "dm").rglob("*.metal") if "gen" not in p.parts):
         ok, _ = _patch_metal_file(mf, engine_dir, r"\w*(?:present|blit|disp|swap)\w*")
         if ok:
@@ -271,7 +303,7 @@ def patch_color_shader(engine_dir: Path) -> None:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Tiêm bộ lọc màu TV OLED Sống động + CAS 5-tap vào present.metal")
+    ap = argparse.ArgumentParser(description="Tiêm bộ lọc màu TV OLED Sống động + CAS 5-tap an toàn 100%")
     ap.add_argument("--engine-dir", type=Path, required=True, help="Thư mục engine nxnative")
     args = ap.parse_args()
     patch_color_shader(args.engine_dir.resolve())

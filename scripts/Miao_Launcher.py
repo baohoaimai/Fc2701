@@ -396,7 +396,9 @@ private final class MiaoToolWindowPresenter {
 
     func present<V: View>(_ rootView: V) {
         DispatchQueue.main.async {
-            self.dismiss()
+            self.toolWindow?.isHidden = true
+            self.toolWindow?.rootViewController = nil
+            self.toolWindow = nil
             guard let scene = UIApplication.shared.connectedScenes
                 .compactMap({ $0 as? UIWindowScene })
                 .first(where: { $0.activationState == .foregroundActive })
@@ -415,9 +417,11 @@ private final class MiaoToolWindowPresenter {
     }
 
     func dismiss() {
-        toolWindow?.isHidden = true
-        toolWindow?.rootViewController = nil
-        toolWindow = nil
+        DispatchQueue.main.async {
+            self.toolWindow?.isHidden = true
+            self.toolWindow?.rootViewController = nil
+            self.toolWindow = nil
+        }
     }
 }
 
@@ -699,8 +703,9 @@ private final class MiaoTouchPosState: ObservableObject {
         didSet { persistAndExport() }
     }
 
-    // Lưu TỶ LỆ KÍCH THƯỚC (0.70 ... 1.60) — lưu dạng String trong UserDefaults + đồng bộ chắc chắn vào env.txt
+    // Lưu TỶ LỆ KÍCH THƯỚC (0.70 ... 1.60) — lưu dạng String trong UserDefaults + tự lưu vào env.txt sau 0.15s
     @Published var scales: [String: Double] = [:]
+    private var scaleSaveWork: DispatchWorkItem?
 
     static func scaleKey(for id: String) -> String {
         switch id {
@@ -788,7 +793,16 @@ private final class MiaoTouchPosState: ObservableObject {
             next[sk] = clamped
         }
         scales = next
-        if commit { persistAndExport() }
+        scaleSaveWork?.cancel()
+        if commit {
+            persistAndExport()
+        } else {
+            let work = DispatchWorkItem { [weak self] in
+                self?.persistAndExport()
+            }
+            scaleSaveWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+        }
     }
 
     func resetAll() {
@@ -990,6 +1004,7 @@ private struct MiaoTouchArrangeView: View {
                 }
             }
         }
+        .onDisappear { state.persistAndExport() }
     }
 }
 
