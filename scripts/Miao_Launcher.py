@@ -692,14 +692,44 @@ private final class MiaoTouchPosState: ObservableObject {
         .init(id: "B",     title: "B",     baseX: 0.88, baseY: 0.86, base2DX: 0.88, base2DY: 0.86, size: 46, only3D: false),
     ]
 
-    // Lưu TỌA ĐỘ TUYỆT ĐỐI (tx, ty) theo tỷ lệ màn hình (0.03 ... 0.97) — kéo tới đâu vào game hiện đúng tọa độ đó!
+    private let scaleUdKey = "miao_touch_scale_v31"
+
+    // Lưu TỌA ĐỘ TUYỆT ĐỐI (tx, ty) theo tỷ lệ màn hình (0.03 ... 0.97)
     @Published var positions: [String: [Double]] = [:] {
         didSet { persistAndExport() }
+    }
+
+    // Lưu TỶ LỆ KÍCH THƯỚC (0.70 ... 1.60) theo nhóm/nút thật của DmPadGeo
+    @Published var scales: [String: Double] = [:] {
+        didSet { persistAndExport() }
+    }
+
+    static func scaleKey(for id: String) -> String {
+        switch id {
+        case "A", "B", "X", "Y": return "ABXY"
+        case "L3", "R3": return "LR3"
+        default: return id
+        }
+    }
+
+    static func scaleDisplayName(for id: String) -> String {
+        switch id {
+        case "A", "B", "X", "Y": return "Cụm A/B/X/Y"
+        case "L3", "R3": return "Cặp L3/R3"
+        case "MINUS": return "Nút -"
+        case "PLUS": return "Nút +"
+        case "STICK": return "Cần Stick"
+        case "DPAD": return "D-Pad"
+        default: return "Nút \(id)"
+        }
     }
 
     private init() {
         if let saved = UserDefaults.standard.dictionary(forKey: udKey) as? [String: [Double]] {
             self.positions = saved
+        }
+        if let savedSc = UserDefaults.standard.dictionary(forKey: scaleUdKey) as? [String: Double] {
+            self.scales = savedSc
         }
         persistAndExport()
     }
@@ -719,28 +749,69 @@ private final class MiaoTouchPosState: ObservableObject {
         positions = next
     }
 
+    func scale(for id: String) -> Double {
+        let sk = Self.scaleKey(for: id)
+        return scales[sk] ?? 1.0
+    }
+
+    func setScale(_ value: Double, for id: String) {
+        let sk = Self.scaleKey(for: id)
+        let clamped = max(0.70, min(1.60, value))
+        var next = scales
+        if abs(clamped - 1.0) < 0.02 {
+            next.removeValue(forKey: sk)
+        } else {
+            next[sk] = clamped
+        }
+        scales = next
+    }
+
     func resetAll() {
         positions = [:]
+        scales = [:]
     }
 
     var summaryText: String {
-        positions.isEmpty ? "Mặc định" : "Đã chỉnh \(positions.count) nút"
+        if positions.isEmpty && scales.isEmpty { return "Mặc định" }
+        var parts: [String] = []
+        if !positions.isEmpty { parts.append("vị trí \(positions.count) nút") }
+        if !scales.isEmpty { parts.append("cỡ \(scales.count) nhóm") }
+        return "Đã chỉnh " + parts.joined(separator: ", ")
     }
 
     private func persistAndExport() {
         UserDefaults.standard.set(positions, forKey: udKey)
-        let parts = Self.items.compactMap { item -> String? in
+        UserDefaults.standard.set(scales, forKey: scaleUdKey)
+
+        let posParts = Self.items.compactMap { item -> String? in
             guard let arr = positions[item.id], arr.count == 2 else { return nil }
             return String(format: "%@:%.4f,%.4f", item.id, arr[0], arr[1])
         }
-        if parts.isEmpty {
-            unsetenv("DM_MIAO_TOUCH_POS")
-            miaoMergeIntoEnvTxt([:], removeKeys: ["DM_MIAO_TOUCH_POS"])
-        } else {
-            let val = "ABS;" + parts.joined(separator: ";")
-            setenv("DM_MIAO_TOUCH_POS", val, 1)
-            miaoMergeIntoEnvTxt(["DM_MIAO_TOUCH_POS": val])
+        let scaleKeysOrder = ["STICK", "DPAD", "ABXY", "ZL", "L", "ZR", "R", "LR3", "MINUS", "PLUS"]
+        let scaleParts = scaleKeysOrder.compactMap { sk -> String? in
+            guard let v = scales[sk] else { return nil }
+            return String(format: "%@:%.2f", sk, v)
         }
+
+        var toSet: [String: String] = [:]
+        var toDel: Set<String> = []
+        if posParts.isEmpty {
+            unsetenv("DM_MIAO_TOUCH_POS")
+            toDel.insert("DM_MIAO_TOUCH_POS")
+        } else {
+            let val = "ABS;" + posParts.joined(separator: ";")
+            setenv("DM_MIAO_TOUCH_POS", val, 1)
+            toSet["DM_MIAO_TOUCH_POS"] = val
+        }
+        if scaleParts.isEmpty {
+            unsetenv("DM_MIAO_TOUCH_SCALE")
+            toDel.insert("DM_MIAO_TOUCH_SCALE")
+        } else {
+            let sval = scaleParts.joined(separator: ";")
+            setenv("DM_MIAO_TOUCH_SCALE", sval, 1)
+            toSet["DM_MIAO_TOUCH_SCALE"] = sval
+        }
+        miaoMergeIntoEnvTxt(toSet, removeKeys: toDel)
     }
 }
 
@@ -748,10 +819,13 @@ private struct MiaoTouchArrangeView: View {
     @ObservedObject private var state = MiaoTouchPosState.shared
     @State private var activeDrag: [String: CGSize] = [:]
     @State private var is3DMode: Bool = true
+    @State private var selectedID: String? = nil
 
     var body: some View {
         ZStack {
-            Color(red: 0.06, green: 0.05, blue: 0.08).ignoresSafeArea()
+            Color(red: 0.06, green: 0.05, blue: 0.08)
+                .ignoresSafeArea()
+                .onTapGesture { selectedID = nil }
 
             GeometryReader { geo in
                 let w = geo.size.width
@@ -763,6 +837,7 @@ private struct MiaoTouchArrangeView: View {
                     .stroke(Color(red: 1.0, green: 0.65, blue: 0.84).opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
                     .frame(width: min(w * 0.86, h * 16.0 / 9.0), height: min(h * 0.94, w * 9.0 / 16.0))
                     .position(x: w * 0.5, y: h * 0.5)
+                    .allowsHitTesting(false)
 
                 // Thanh công cụ trên cùng giữa (có nút chuyển 2D / 3D)
                 HStack(spacing: 10) {
@@ -778,6 +853,7 @@ private struct MiaoTouchArrangeView: View {
                     Button("Đặt lại") {
                         state.resetAll()
                         activeDrag.removeAll()
+                        selectedID = nil
                     }
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.orange)
@@ -794,28 +870,79 @@ private struct MiaoTouchArrangeView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
                 .background(.ultraThinMaterial, in: Capsule())
-                .position(x: w * 0.5, y: 26)
+                .position(x: w * 0.5, y: 24)
 
-                // 14 cụm nút cảm ứng kéo thả tự do (2D & 3D) — lưu tọa độ tuyệt đối ABS!
+                // Thanh trượt chỉnh kích thước (chỉ hiện khi chạm chọn 1 nút!)
+                if let sel = selectedID {
+                    let curScale = state.scale(for: sel)
+                    HStack(spacing: 10) {
+                        Text("\(MiaoTouchPosState.scaleDisplayName(for: sel)): \(Int(round(curScale * 100)))%")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.93))
+                            .frame(minWidth: 112, alignment: .leading)
+
+                        Slider(
+                            value: Binding(
+                                get: { state.scale(for: sel) },
+                                set: { state.setScale($0, for: sel) }
+                            ),
+                            in: 0.70...1.60,
+                            step: 0.05
+                        )
+                        .tint(Color(red: 0.95, green: 0.36, blue: 0.65))
+                        .frame(width: 150)
+
+                        Button("100%") {
+                            state.setScale(1.0, for: sel)
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.85))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(Color(red: 1.0, green: 0.68, blue: 0.85).opacity(0.45), lineWidth: 1))
+                    .position(x: w * 0.5, y: 66)
+                } else {
+                    Text("Chạm vào nút để chỉnh kích thước • Kéo thả để đổi vị trí")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.white.opacity(0.55))
+                        .position(x: w * 0.5, y: 58)
+                        .allowsHitTesting(false)
+                }
+
+                // 14 cụm nút cảm ứng kéo thả tự do + phóng to/thu nhỏ trực tiếp
                 ForEach(visibleItems) { item in
                     let basePt = state.position(for: item, is3D: is3DMode)
                     let live = activeDrag[item.id] ?? .zero
+                    let sc = CGFloat(state.scale(for: item.id))
+                    let drawSize = item.size * sc
+                    let isSel = (selectedID != nil && MiaoTouchPosState.scaleKey(for: selectedID!) == MiaoTouchPosState.scaleKey(for: item.id))
                     let px = max(24, min(w - 24, basePt.x * w + live.width))
                     let py = max(50, min(h - 24, basePt.y * h + live.height))
 
                     ZStack {
                         Circle()
-                            .fill(Color(red: 0.90, green: 0.28, blue: 0.58).opacity(0.34))
-                            .overlay(Circle().stroke(Color.white.opacity(0.85), lineWidth: 1.5))
+                            .fill(Color(red: 0.90, green: 0.28, blue: 0.58).opacity(isSel ? 0.55 : 0.34))
+                            .overlay(
+                                Circle().stroke(
+                                    isSel ? Color.yellow : Color.white.opacity(0.85),
+                                    lineWidth: isSel ? 2.5 : 1.5
+                                )
+                            )
                         Text(item.title)
-                            .font(.system(size: item.size > 60 ? 13 : 14, weight: .bold))
+                            .font(.system(size: max(11, (item.size > 60 ? 13 : 14) * min(sc, 1.35)), weight: .bold))
                             .foregroundColor(.white)
                     }
-                    .frame(width: item.size, height: item.size)
+                    .frame(width: drawSize, height: drawSize)
                     .position(x: px, y: py)
+                    .onTapGesture {
+                        selectedID = item.id
+                    }
                     .gesture(
                         DragGesture()
                             .onChanged { val in
+                                if selectedID != item.id { selectedID = item.id }
                                 activeDrag[item.id] = val.translation
                             }
                             .onEnded { val in

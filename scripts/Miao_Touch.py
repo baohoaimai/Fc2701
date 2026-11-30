@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-miao_touch.py (v2.9 — Absolute Precision) — Hook tọa độ kéo thả nút cảm ứng THẬT (DM_MIAO_TOUCH_POS)
+miao_touch.py (v3.1 — Absolute Precision) — Hook tọa độ kéo thả nút cảm ứng THẬT (DM_MIAO_TOUCH_POS)
 vào DmPadGeometry.h của NX2Apple/nxnative cho ĐỦ 14/14 nút ở CẢ chế độ 2D và 3D:
   STICK, DPAD, A, B, X, Y, L, R, ZL, ZR, L3, R3, MINUS, PLUS.
 
 Sửa triệt để lỗi 4 nút L/R/ZL/ZR bị kéo lệch/ngược ở v2.7–v2.8:
   1. Hỗ trợ TỌA ĐỘ TUYỆT ĐỐI (`ABS;KEY:tx,ty;...` theo tỷ lệ màn hình 0.03..0.97) đồng bộ với
-     MiaoTouchArrangeView v2.9: kéo nút vào điểm nào trên màn hình là vào game hiện ĐÚNG TỌA ĐỘ ĐÓ,
+     MiaoTouchArrangeView v3.1: kéo nút vào điểm nào trên màn hình là vào game hiện ĐÚNG TỌA ĐỘ ĐÓ,
      không còn phụ thuộc vào vị trí gốc khác nhau của L/R/ZL/ZR trong engine!
      (Vẫn tương thích ngược nếu chuỗi không có tiền tố `ABS;`.)
   2. Dò chính xác 100% thứ tự chỉ số `drop[0..3]` từ cả 4 nguồn chuẩn trong `DmPadGeometry.h` & `DmGamepad.m`:
@@ -26,7 +26,7 @@ from pathlib import Path
 
 
 C_TOUCH_POS_PARSER = r'''
-// === MIAO CUSTOM TOUCH POSITIONS (v2.9 — Absolute Position + Exact drop[4] mapping) ===
+// === MIAO CUSTOM TOUCH POSITIONS (v3.1 — Absolute Position + Exact drop[4] mapping) ===
 static inline int miao_touch_is_abs(void) {
     const char *env = getenv("DM_MIAO_TOUCH_POS");
     return (env && strncmp(env, "ABS;", 4) == 0) ? 1 : 0;
@@ -69,6 +69,29 @@ static inline int miao_lookup_touch_offset(const char *key, float *out_x, float 
         p = semi + 1;
     }
     return 0;
+}
+
+
+static inline float miao_lookup_touch_scale(const char *key) {
+    const char *env = getenv("DM_MIAO_TOUCH_SCALE");
+    if (!env || !env[0] || !key) return 1.0f;
+    size_t klen = strlen(key);
+    const char *p = env;
+    while (*p) {
+        if (strncmp(p, key, klen) == 0 && p[klen] == ':') {
+            char *end1 = NULL;
+            float sc = strtof(p + klen + 1, &end1);
+            if (end1 != p + klen + 1) {
+                if (sc < 0.70f) sc = 0.70f;
+                if (sc > 1.60f) sc = 1.60f;
+                return sc;
+            }
+        }
+        const char *semi = strchr(p, ';');
+        if (!semi) break;
+        p = semi + 1;
+    }
+    return 1.0f;
 }
 
 static inline float miao_clampf(float v, float lo, float hi) {
@@ -521,6 +544,95 @@ def _build_shift_stmts_from_struct(
             matched_desc.append("faceKey[4]+faceSplit->A/B/X/Y")
             continue
 
+    # 6) Áp dụng kích thước nút tùy chỉnh (DM_MIAO_TOUCH_SCALE: 0.70 .. 1.60) trực tiếp lên DmPadGeo
+    scale_lines: list[str] = []
+    if "stickR" in field_names:
+        scale_lines.append(
+            f'    {{ float _sc = miao_lookup_touch_scale("STICK"); if (_sc != 1.0f) {{ {accessor}stickR *= _sc;'
+            + (f' {accessor}knobR *= _sc;' if "knobR" in field_names else '')
+            + ' } }'
+        )
+    if "dpadR" in field_names:
+        scale_lines.append(
+            f'    {{ float _sc = miao_lookup_touch_scale("DPAD"); if (_sc != 1.0f) {{ {accessor}dpadR *= _sc;'
+            + (f' {accessor}armW *= _sc;' if "armW" in field_names else '')
+            + (f' {accessor}armIn *= _sc;' if "armIn" in field_names else '')
+            + ' } }'
+        )
+    if "faceR" in field_names:
+        scale_lines.append(
+            f'    {{ float _sc = miao_lookup_touch_scale("ABXY"); if (_sc != 1.0f) {{ {accessor}faceR *= _sc;'
+            + (f' {accessor}faceHitR *= _sc;' if "faceHitR" in field_names else '')
+            + (f' if (!{accessor}faceSplit) {accessor}faceGap *= _sc;' if ("faceGap" in field_names and "faceSplit" in field_names) else '')
+            + ' } }'
+        )
+    if "clickR" in field_names:
+        scale_lines.append(
+            f'    {{ float _sc = miao_lookup_touch_scale("LR3"); if (_sc != 1.0f) {{ {accessor}clickR *= _sc; }} }}'
+        )
+    if "dropR" in field_names and "drop" in field_names:
+        if drop_order:
+            c_arr_s = ", ".join(f'"{k}"' for k in drop_order)
+            scale_lines.append(
+                f'    {{\n'
+                f'        static const char *_miao_sdk[4] = {{ {c_arr_s} }};\n'
+                f'        for (int _si = 0; _si < 4; _si++) {{\n'
+                f'            const char *_sk = _miao_sdk[_si];\n'
+                f'            int _on_left = ((float){accessor}drop[_si].x < ({w_expr}) * 0.5f);\n'
+                f'            if (_on_left && (_sk[0] == \'R\' || (_sk[0] == \'Z\' && _sk[1] == \'R\'))) _sk = (_sk[0] == \'Z\') ? "ZL" : "L";\n'
+                f'            else if (!_on_left && (_sk[0] == \'L\' || (_sk[0] == \'Z\' && _sk[1] == \'L\'))) _sk = (_sk[0] == \'Z\') ? "ZR" : "R";\n'
+                f'            float _sc = miao_lookup_touch_scale(_sk);\n'
+                f'            if (_sc != 1.0f) {accessor}dropR[_si] *= _sc;\n'
+                f'        }}\n'
+                f'    }}'
+            )
+        else:
+            scale_lines.append(
+                f'    {{\n'
+                f'        int _sl[4], _sr[4], _nsl = 0, _nsr = 0;\n'
+                f'        for (int _si = 0; _si < 4; _si++) {{\n'
+                f'            if ((float){accessor}drop[_si].x < ({w_expr}) * 0.5f) _sl[_nsl++] = _si;\n'
+                f'            else _sr[_nsr++] = _si;\n'
+                f'        }}\n'
+                f'        const char *_miao_sdk[4] = {{ "ZL", "L", "ZR", "R" }};\n'
+                f'        if (_nsl == 2) {{\n'
+                f'            int _a = _sl[0], _b = _sl[1];\n'
+                f'            int _a_is_zl = ((float){accessor}drop[_a].y < (float){accessor}drop[_b].y - 1.0f) || (miao_absf((float){accessor}drop[_a].y - (float){accessor}drop[_b].y) <= 1.0f && (float){accessor}drop[_a].x < (float){accessor}drop[_b].x);\n'
+                f'            _miao_sdk[_a] = _a_is_zl ? "ZL" : "L";\n'
+                f'            _miao_sdk[_b] = _a_is_zl ? "L"  : "ZL";\n'
+                f'        }}\n'
+                f'        if (_nsr == 2) {{\n'
+                f'            int _a = _sr[0], _b = _sr[1];\n'
+                f'            int _a_is_zr = ((float){accessor}drop[_a].y < (float){accessor}drop[_b].y - 1.0f) || (miao_absf((float){accessor}drop[_a].y - (float){accessor}drop[_b].y) <= 1.0f && (float){accessor}drop[_a].x > (float){accessor}drop[_b].x);\n'
+                f'            _miao_sdk[_a] = _a_is_zr ? "ZR" : "R";\n'
+                f'            _miao_sdk[_b] = _a_is_zr ? "R"  : "ZR";\n'
+                f'        }}\n'
+                f'        for (int _si = 0; _si < 4; _si++) {{\n'
+                f'            float _sc = miao_lookup_touch_scale(_miao_sdk[_si]);\n'
+                f'            if (_sc != 1.0f) {accessor}dropR[_si] *= _sc;\n'
+                f'        }}\n'
+                f'    }}'
+            )
+    if "pill" in field_names:
+        scale_lines.append(
+            f'    for (int _spi = 0; _spi < 2; _spi++) {{\n'
+            f'        float _pmx = (float)({accessor}pill[_spi].origin.x + {accessor}pill[_spi].size.width * 0.5);\n'
+            f'        const char *_spk = (_pmx < ({w_expr}) * 0.5f) ? "MINUS" : "PLUS";\n'
+            f'        float _sc = miao_lookup_touch_scale(_spk);\n'
+            f'        if (_sc != 1.0f) {{\n'
+            f'            CGFloat _cx = {accessor}pill[_spi].origin.x + {accessor}pill[_spi].size.width * 0.5;\n'
+            f'            CGFloat _cy = {accessor}pill[_spi].origin.y + {accessor}pill[_spi].size.height * 0.5;\n'
+            f'            {accessor}pill[_spi].size.width *= _sc;\n'
+            f'            {accessor}pill[_spi].size.height *= _sc;\n'
+            f'            {accessor}pill[_spi].origin.x = _cx - {accessor}pill[_spi].size.width * 0.5;\n'
+            f'            {accessor}pill[_spi].origin.y = _cy - {accessor}pill[_spi].size.height * 0.5;\n'
+            f'        }}\n'
+            f'    }}'
+        )
+    if scale_lines:
+        stmts = scale_lines + stmts
+        matched_desc.append("SCALE(0.7x-1.6x)")
+
     return stmts, matched_desc
 
 
@@ -635,7 +747,7 @@ def patch_pad_geometry(engine_dir: Path) -> None:
             continue
 
         inject_block = (
-            "\n    // === MIAO_TOUCH_POS_APPLY (v2.9 — Absolute Precision) ===\n"
+            "\n    // === MIAO_TOUCH_POS_APPLY (v3.1 — Absolute Precision) ===\n"
             "    float _mdx = 0.0f, _mdy = 0.0f;\n"
             "    int _miao_abs = miao_touch_is_abs();\n"
             + "\n".join(stmts)
@@ -658,7 +770,7 @@ def patch_pad_geometry(engine_dir: Path) -> None:
                 geom_h.write_text(orig, encoding="utf-8")
                 clang_ok = False
         if clang_ok:
-            print(f"[TOUCH] Đã tiêm hook tọa độ DM_MIAO_TOUCH_POS v2.9 ({len(matched_desc)} nhóm: {', '.join(matched_desc)}) vào {fn_name}() trong DmPadGeometry.h — clang OK!")
+            print(f"[TOUCH] Đã tiêm hook tọa độ DM_MIAO_TOUCH_POS v3.1 ({len(matched_desc)} nhóm: {', '.join(matched_desc)}) vào {fn_name}() trong DmPadGeometry.h — clang OK!")
             return
 
     print(f"[TOUCH] Không khớp hàm/trường nào trong DmPadGeometry.h (các hàm thấy: {fn_sigs}) — giữ nguyên bản gốc để build sạch.")
