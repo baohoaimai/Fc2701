@@ -242,7 +242,7 @@ def patch_settings_tsv(engine_dir: Path) -> None:
         )
     if "DM_MIAO_COLOR" not in seen:
         out.append(
-            f"DM_MIAO_COLOR\tchoice\t0=Mặc định (Gốc),1=Cỏ tươi sống động,2=Điện ảnh\t0\talways\t{game_sec}\t"
+            f"DM_MIAO_COLOR\tchoice\t0=Mặc định (Gốc),1=TV Sống động (Rực xanh & đỏ),2=Điện ảnh truyền hình\t0\talways\t{game_sec}\t"
             f"Chỉnh màu\tmiaomiaochinhmau\tlevel=basic"
         )
     if "DM_MIAO_SHARP" not in seen:
@@ -287,7 +287,7 @@ def patch_main_m_presets(engine_dir: Path) -> None:
         "} else if (_miao_p && strcmp(_miao_p, \"2\") == 0) {",
         "    setenv(\"DM_OPMODE\", \"1\", 1);",
         "    setenv(\"DM_FPS_TARGET\", \"60\", 1);",
-        "    setenv(\"DM_PRESENT_UPSCALE\", \"off\", 1);",
+        "    setenv(\"DM_PRESENT_UPSCALE\", \"metalfx\", 1);",
         "    setenv(\"DM_NVN_ANISO\", \"0\", 1);",
         "    setenv(\"DM_NO_BC_ASTC\", \"0\", 1);",
         "    setenv(\"DM_NVN_CUT\", \"24\", 1);",
@@ -295,8 +295,10 @@ def patch_main_m_presets(engine_dir: Path) -> None:
         "} else if (_miao_p && strcmp(_miao_p, \"3\") == 0) {",
         "    setenv(\"DM_OPMODE\", \"1\", 1);",
         "    setenv(\"DM_FPS_TARGET\", \"60\", 1);",
-        "    setenv(\"DM_PRESENT_UPSCALE\", \"off\", 1);",
+        "    setenv(\"DM_PRESENT_UPSCALE\", \"metalfx\", 1);",
         "    setenv(\"DM_NVN_ANISO\", \"16\", 1);",
+        "    setenv(\"DM_MIAO_COLOR\", \"1\", 1);",
+        "    setenv(\"DM_MIAO_SHARP\", \"2\", 1);",
         "    setenv(\"DM_NO_BC_ASTC\", \"0\", 1);",
         "    setenv(\"DM_NVN_CUT\", \"24\", 1);",
         "    setenv(\"DM_NVN_CUT_BUSY\", \"0\", 1);",
@@ -485,6 +487,8 @@ private final class MiaoPresetState: ObservableObject {
         "DM_PRESENT_UPSCALE",
         "DM_NVN_ANISO",
         "DM_GUEST_FILE",
+        "DM_MIAO_COLOR",
+        "DM_MIAO_SHARP",
     ]
 
     @Published var preset: Int {
@@ -499,8 +503,8 @@ private final class MiaoPresetState: ObservableObject {
     var summaryText: String {
         switch preset {
         case 1: return "1080p · 30 fps · Aniso Tắt · Mát máy A15/A16 (đang khóa mục đồ họa)"
-        case 2: return "1080p · 60 fps · Aniso Tắt · Mượt 60fps (đang khóa mục đồ họa)"
-        case 3: return "1080p · 60 fps · Aniso 16x · Đẹp nhất (đang khóa mục đồ họa)"
+        case 2: return "1080p · 60 fps · MetalFX · Mượt & Nét (đang khóa mục đồ họa)"
+        case 3: return "1080p · 60 fps · MetalFX · Aniso 16x · TV Sống động + CAS+ (15 Pro+)"
         default: return "Tự do chỉnh từng thông số bên dưới (khuyên giữ 1080p Docked)"
         }
     }
@@ -555,7 +559,7 @@ private final class MiaoPresetState: ObservableObject {
                 "DM_MIAO_PRESET": "2",
                 "DM_OPMODE": "1",
                 "DM_FPS_TARGET": "60",
-                "DM_PRESENT_UPSCALE": "off",
+                "DM_PRESENT_UPSCALE": "metalfx",
                 "DM_NVN_ANISO": "0",
                 "DM_NO_BC_ASTC": "0",
                 "DM_NVN_CUT": "24",
@@ -566,8 +570,10 @@ private final class MiaoPresetState: ObservableObject {
                 "DM_MIAO_PRESET": "3",
                 "DM_OPMODE": "1",
                 "DM_FPS_TARGET": "60",
-                "DM_PRESENT_UPSCALE": "off",
+                "DM_PRESENT_UPSCALE": "metalfx",
                 "DM_NVN_ANISO": "16",
+                "DM_MIAO_COLOR": "1",
+                "DM_MIAO_SHARP": "2",
                 "DM_NO_BC_ASTC": "0",
                 "DM_NVN_CUT": "24",
                 "DM_NVN_CUT_BUSY": "0",
