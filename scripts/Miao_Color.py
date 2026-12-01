@@ -27,7 +27,7 @@ from pathlib import Path
 
 
 MSL_COLOR_AND_CAS_HELPER = r"""
-// === MIAO TV OLED VIVID COLOR (miaomiaochinhmau v3.3) + AMD CAS 5-TAP ===
+// === MIAO TV OLED VIVID COLOR (miaomiaochinhmau v3.4) + AMD CAS 5-TAP ===
 constant uint miao_sharp_mode [[function_constant(298)]];
 constant uint miao_color_mode [[function_constant(299)]];
 
@@ -115,6 +115,112 @@ static MTLFunctionConstantValues *miao_present_fc_values(void) {
 """
 
 
+
+def _inject_constant_values_balanced(src: str, fn_name: str, is_present_file: bool) -> tuple[str, int]:
+    """
+    Tìm chính xác các lời gọi Objective-C `[recv newFunctionWithName:...]` bằng cách đếm cặp ngoặc vuông
+    lồng nhau `[` / `]` (bỏ qua chuỗi `"..."` và comment), tránh chèn nhầm vào bên trong `ty[k->kind]`.
+    """
+    out = []
+    pos = 0
+    n = len(src)
+    count = 0
+    target_tok = "newFunctionWithName:"
+
+    while True:
+        idx = src.find(target_tok, pos)
+        if idx == -1:
+            out.append(src[pos:])
+            break
+
+        # Tìm dấu '[' mở của chính message send chứa newFunctionWithName:
+        open_idx = -1
+        depth = 0
+        j = idx - 1
+        while j >= pos:
+            ch = src[j]
+            if ch == "]":
+                depth += 1
+            elif ch == "[":
+                if depth == 0:
+                    open_idx = j
+                    break
+                depth -= 1
+            elif ch in (";", "{", "}", "\n") and depth == 0:
+                # Nếu gặp dấu ; hoặc { ở ngoài ngoặc thì không phải lời gọi hợp lệ
+                if ch in (";", "{", "}"):
+                    break
+            j -= 1
+
+        if open_idx == -1:
+            out.append(src[pos : idx + len(target_tok)])
+            pos = idx + len(target_tok)
+            continue
+
+        # Quét tiến từ open_idx để tìm dấu ']' đóng tương ứng ở depth == 0
+        k = open_idx
+        depth = 0
+        close_idx = -1
+        in_str = False
+        in_line_comment = False
+        in_block_comment = False
+        while k < n:
+            ch = src[k]
+            nxt = src[k + 1] if k + 1 < n else ""
+            if in_line_comment:
+                if ch == "\n":
+                    in_line_comment = False
+            elif in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    k += 1
+            elif in_str:
+                if ch == "\\":
+                    k += 1
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == "/" and nxt == "/":
+                    in_line_comment = True
+                    k += 1
+                elif ch == "/" and nxt == "*":
+                    in_block_comment = True
+                    k += 1
+                elif ch == '"':
+                    in_str = True
+                elif ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth == 0:
+                        close_idx = k
+                        break
+            k += 1
+
+        if close_idx == -1:
+            out.append(src[pos : idx + len(target_tok)])
+            pos = idx + len(target_tok)
+            continue
+
+        call_expr = src[open_idx : close_idx + 1]
+        # Kiểm tra xem ở cấp ngoài cùng của call_expr đã có constantValues: chưa
+        # (hoặc nếu file không phải present file thì chỉ patch khi gọi đúng @"<fn_name>")
+        already_has_cv = "constantValues:" in call_expr
+        matches_lit = f'@"{fn_name}"' in call_expr
+
+        if (not already_has_cv) and (is_present_file or matches_lit):
+            inner = src[open_idx:close_idx].rstrip()
+            out.append(src[pos:open_idx])
+            out.append(inner + " constantValues:miao_present_fc_values() error:nil]")
+            count += 1
+        else:
+            out.append(src[pos : close_idx + 1])
+
+        pos = close_idx + 1
+
+    return "".join(out), count
+
+
 def _bind_fc_in_all_present_objc(engine_dir: Path, fn_name: str) -> int:
     """
     Quét TOÀN BỘ file .m/.mm dưới dm/ để gắn `constantValues:miao_present_fc_values() error:nil`
@@ -125,13 +231,6 @@ def _bind_fc_in_all_present_objc(engine_dir: Path, fn_name: str) -> int:
     dm_dir = engine_dir / "dm"
     if not dm_dir.is_dir():
         return 0
-
-    pat_lit = re.compile(
-        r"(\[[^\]]+\s+newFunctionWithName:\s*@\"" + re.escape(fn_name) + r"\"\s*)\]"
-    )
-    pat_any = re.compile(
-        r"(\[[^\]]+\s+newFunctionWithName:\s*(?![^\]]*constantValues:)[^\]]+?)\s*\]"
-    )
 
     bound_files = 0
     for ext in ("*.m", "*.mm"):
@@ -147,14 +246,10 @@ def _bind_fc_in_all_present_objc(engine_dir: Path, fn_name: str) -> int:
                 tok in src
                 for tok in ("present_pipeline", "dev_rps", "present.metal", "present.metallib", "fs_hdr_itm", "fs_pq_linear")
             )
-            has_lit = bool(pat_lit.search(src))
-            if not is_present_file and not has_lit:
+            if "newFunctionWithName:" not in src:
                 continue
 
-            if is_present_file:
-                updated, n_sub = pat_any.subn(r"\1 constantValues:miao_present_fc_values() error:nil]", src)
-            else:
-                updated, n_sub = pat_lit.subn(r"\1constantValues:miao_present_fc_values() error:nil]", src)
+            updated, n_sub = _inject_constant_values_balanced(src, fn_name, is_present_file)
 
             if n_sub == 0:
                 continue
@@ -283,7 +378,7 @@ def _patch_metal_file(f: Path, engine_dir: Path, fn_pattern: str) -> tuple[bool,
             f.write_text(src, encoding="utf-8")
             return False, fn_name
 
-    print(f"[COLOR] Đã tiêm {mode_note} (miaomiaochinhmau v3.3) vào {f.relative_to(engine_dir)} ({fn_name}) — metal OK!")
+    print(f"[COLOR] Đã tiêm {mode_note} (miaomiaochinhmau v3.4) vào {f.relative_to(engine_dir)} ({fn_name}) — metal OK!")
     return True, fn_name
 
 
